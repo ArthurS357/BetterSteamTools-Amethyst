@@ -36,6 +36,7 @@ configure_file(
     "${CMAKE_CURRENT_BINARY_DIR}/generated/OpenSteamToolBuildInfo.h"
     @ONLY
 )
+configure_file(version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/version.rc" @ONLY)
 
 # ---------------------------------------------------------------------------
 # Dependency recipes (FetchContent-backed, cached at <repo>/.deps).
@@ -121,6 +122,9 @@ add_subdirectory(OSTPlatform)
 # AmethystTool — the hook DLL injected into Steam (always 64-bit).
 add_library(AmethystTool SHARED
     dllmain.cpp
+
+    # Windows VERSIONINFO (file properties), generated from version.rc.in
+    "${CMAKE_CURRENT_BINARY_DIR}/version.rc"
 
     # Shared utilities
     Utils/Tickets/AppTicket.cpp
