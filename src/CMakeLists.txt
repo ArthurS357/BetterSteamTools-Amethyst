@@ -1,10 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
-project(AmethystTool VERSION 1.0.0 LANGUAGES C CXX)
+project(AmethystTool VERSION 1.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
-set(OPENSTEAMTOOL_VERSION "${PROJECT_VERSION}" CACHE STRING "Version string embedded into AmethystTool.dll")
+# Version string embedded into AmethystTool.dll. Not cached on purpose: a cached default
+# survives a project() version bump (build.ps1 -Clean keeps CMakeCache.txt).
+# -DOPENSTEAMTOOL_VERSION=x still overrides it.
+if(NOT DEFINED OPENSTEAMTOOL_VERSION)
+    set(OPENSTEAMTOOL_VERSION "${PROJECT_VERSION}")
+endif()
 
 # Allow CMAKE_MSVC_RUNTIME_LIBRARY to control runtime selection for all targets,
 # including dependencies pulled in via FetchContent.

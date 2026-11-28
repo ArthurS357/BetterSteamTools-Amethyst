@@ -273,9 +273,10 @@ enabled = false
 denuvo_aliases = false
 
 [shadow]
-# Shadow-mode fingerprint recorder (v1.5.0). OFF by default. For maintainers who want
-# to migrate the signature (pattern) files to a new Steam build by hand with
-# tools/pattern_migrate; nothing in AmethystTool reads what it writes.
+# Shadow-mode fingerprint recorder (v1.5.0). OFF by default. The fingerprints are the
+# input for migrating the signature (pattern) files to a new Steam build: by hand with
+# tools/pattern_migrate, or, since v1.6.0, by AmethystTool itself, which reads them at
+# startup for the auto-migration (auto_migrate below).
 #
 # With record = true, once per Steam build, after the hooks are installed and only if
 # every required function was found, a low-priority background thread reads
