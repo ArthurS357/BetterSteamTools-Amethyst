@@ -306,7 +306,7 @@ namespace PatternRecorderLogic {
         std::string out;
         out += "# AmethystTool shadow-mode fingerprints (v1.5.0, pillar 4).\n";
         out += "# Recorded once per Steam build from the DLL on disk. Local only: never uploaded,\n";
-        out += "# never read at runtime. Input for tools/pattern_migrate.\n";
+        out += "# read by the runtime auto-migration (v1.6.0+). Input for tools/pattern_migrate too.\n";
         out += "version = " + std::to_string(kFileVersion) + "\n";
         out += "component = " + TomlQuote(component) + "\n";
         out += "sha256 = " + TomlQuote(sha256) + "\n";
