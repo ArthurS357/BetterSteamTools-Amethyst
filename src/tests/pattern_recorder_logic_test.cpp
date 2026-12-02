@@ -309,6 +309,8 @@ namespace {
         EXPECT_TRUE(has("component = \"steamclient\"\n"));
         EXPECT_TRUE(has("sha256 = \"" + kSha + "\"\n"));
         EXPECT_TRUE(has("prefix_len = 64\n"));
+        EXPECT_TRUE(has("\nengine = 2\n"));
+        EXPECT_TRUE(IsCurrentEngine(text));
         EXPECT_TRUE(has("skipped = [\"Gone\"]\n"));
         EXPECT_TRUE(has("\n[[function]]\nname = \"F\"\n"));
         EXPECT_TRUE(has("rva = \"0x1070\"\n"));
@@ -319,6 +321,74 @@ namespace {
         EXPECT_TRUE(has("calls = [\"A\"]\n"));
         // the masked prefix: call rel32 and RIP-relative disp32 are wildcards, the seed is not
         EXPECT_TRUE(has("B8 F0 F0 F0 F0 E8 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 85 C0 74 02"));
+    }
+
+    // ── engine marker (v1.7.0) ───────────────────────────────────────
+
+    TEST(PatternRecorderEngine, OnlyTheExactLineMarksAFileAsCurrent) {
+        EXPECT_TRUE(IsCurrentEngine("version = 1\nengine = 2\n"));
+        EXPECT_TRUE(IsCurrentEngine("version = 1\r\nengine = 2\r\nsha256 = \"x\""));
+        EXPECT_TRUE(IsCurrentEngine("engine = 2"));
+        // a v1.6.0 file, a later or earlier engine, the text inside another line
+        EXPECT_FALSE(IsCurrentEngine("version = 1\nprefix_len = 64\n\n[[function]]\n"));
+        EXPECT_FALSE(IsCurrentEngine("engine = 1\n"));
+        EXPECT_FALSE(IsCurrentEngine("engine = 20\n"));
+        EXPECT_FALSE(IsCurrentEngine("# engine = 2\n"));
+        EXPECT_FALSE(IsCurrentEngine("name = \"engine = 2\"\n"));
+        EXPECT_FALSE(IsCurrentEngine(""));
+    }
+
+    // ── chained unwind info (v1.7.0) ─────────────────────────────────
+
+    // One section ".rdata" at RVA 0x5000, file offset 0, 0x100 bytes.
+    struct UnwindFixture {
+        Bytes file = Bytes(0x100, 0);
+        PeLayout layout;
+
+        UnwindFixture() {
+            detail::Section s;
+            s.name = ".rdata";
+            s.virtualSize = 0x100;
+            s.virtualAddress = 0x5000;
+            s.rawSize = 0x100;
+            s.rawOffset = 0;
+            layout.sections.push_back(s);
+        }
+        // UNWIND_INFO at `off`: version 1, `flags`, `codes` unwind codes, then (when
+        // chained) the RUNTIME_FUNCTION of the primary.
+        void Unwind(std::size_t off, std::uint8_t flags, std::uint8_t codes, std::uint32_t primary) {
+            file[off] = static_cast<std::uint8_t>(1 | (flags << 3));
+            file[off + 2] = codes;
+            const std::size_t rf = off + 4 + 2 * ((codes + 1u) & ~1u);
+            if (rf + 12 <= file.size()) Put32(file, rf, primary);
+        }
+    };
+
+    TEST(PatternRecorderUnwind, AChainedEntryNamesItsPrimary) {
+        UnwindFixture u;
+        u.Unwind(0x10, 0x4, 3, 0x1234);                      // 3 codes: padded to 4, RF at +12
+        u.Unwind(0x40, 0x4, 0, 0x5678);                      // no codes: RF right after the header
+        u.Unwind(0x60, 0x4 | 0x1, 2, 0x9ABC);                // chain plus another flag
+        EXPECT_EQ(ChainedPrimary(u.file, u.layout, 0x5010).value_or(0), 0x1234u);
+        EXPECT_EQ(ChainedPrimary(u.file, u.layout, 0x5040).value_or(0), 0x5678u);
+        EXPECT_EQ(ChainedPrimary(u.file, u.layout, 0x5060).value_or(0), 0x9ABCu);
+    }
+
+    TEST(PatternRecorderUnwind, APrimaryAnUnknownVersionOrAnythingOutsideTheFileIsNotAChain) {
+        UnwindFixture u;
+        u.Unwind(0x10, 0x0, 2, 0x1234);                      // primary (no CHAININFO)
+        u.Unwind(0x30, 0x4, 2, 0x1234);
+        u.file[0x30] = static_cast<std::uint8_t>(3 | (0x4 << 3));   // version 3
+        u.Unwind(0x50, 0x4, 2, 0);                           // chained to RVA 0: garbage
+        u.Unwind(0xF8, 0x4, 0, 0x1234);                      // its RUNTIME_FUNCTION runs past the section
+        EXPECT_FALSE(ChainedPrimary(u.file, u.layout, 0x5010).has_value());
+        EXPECT_FALSE(ChainedPrimary(u.file, u.layout, 0x5030).has_value());
+        EXPECT_FALSE(ChainedPrimary(u.file, u.layout, 0x5050).has_value());
+        EXPECT_FALSE(ChainedPrimary(u.file, u.layout, 0x50F8).has_value());
+        EXPECT_FALSE(ChainedPrimary(u.file, u.layout, 0x50FE).has_value());   // header itself cut
+        EXPECT_FALSE(ChainedPrimary(u.file, u.layout, 0x9000).has_value());   // no section
+        EXPECT_FALSE(ChainedPrimary(u.file, u.layout, 0xFFFFFFFF).has_value());
+        EXPECT_FALSE(ChainedPrimary(Bytes(0x10, 0), u.layout, 0x5000).has_value());   // file shorter than the section
     }
 
     TEST(PatternRecorderText, ItHoldsNothingAboutTheMachine) {

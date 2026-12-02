@@ -283,14 +283,16 @@ denuvo_aliases = false
 # steamclient64.dll / steamui.dll from disk and writes
 #   <Steam>\amethysttool\fingerprint\<component>\<sha256>.toml
 # (a temp file and an atomic rename). Each entry holds a function name, its RVA, the
-# size from the unwind table, the first ~64 bytes of code with the addresses that change
-# between builds masked, and which other known functions it calls.
+# size from the unwind table, the first ~64 bytes of code (up to 256 when 64 are not
+# unique, since v1.7.0) with the addresses that change between builds masked, and which
+# other known functions it calls.
 #
 # - Local files only: nothing is sent anywhere, no account, path, time or machine data.
 # - The DLL is read from disk, not from memory: the hooks have already overwritten the
 #   first bytes of the functions in memory.
 # - Costs one read of the DLL (~20 MB) and a few seconds of background CPU per Steam
-#   build; later launches only check that the file exists.
+#   build; later launches only check that the file exists (a file written before v1.7.0
+#   is recorded again once).
 # - Read at Steam startup (not hot-reloaded).
 record = false
 

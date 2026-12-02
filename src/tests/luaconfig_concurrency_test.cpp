@@ -438,3 +438,107 @@ TEST_F(LuaConfigConcurrency, GetAllDepotIdsDoesNotGuaranteeAscendingOrder) {
     EXPECT_FALSE(std::is_sorted(fromAsc.begin(), fromAsc.end()) &&
                  std::is_sorted(fromDesc.begin(), fromDesc.end()));
 }
+
+// v1.7.0: a top-level `local` used to live only as long as its own line, because each
+// statement runs as its own chunk. From the first such chunk the rest of the file now
+// runs as one chunk, so variables, loops, conditionals and local functions work as in
+// plain Lua.
+TEST_F(LuaConfigConcurrency, LocalsConditionalsAndLoopsWorkAcrossLines) {
+    const std::string oneLine = WriteLua("local_one.lua",
+        "local appid = 12345; if appid then addappid(appid) end\n");
+    LuaConfig::ParseFile(oneLine);
+    EXPECT_TRUE(LuaConfig::HasDepot(12345, false));
+
+    const std::string multi = WriteLua("local_multi.lua",
+        "-- generated header\n"
+        "--[[ a block\n"
+        "     comment ]]\n"
+        "local base = 4000\n"
+        "local function add(n) addappid(base + n) end\n"
+        "for i = 1, 3 do\n"
+        "  add(i)\n"
+        "end\n"
+        "if base == 4000 then addappid(4999) else addappid(4998) end\n"
+        "a = 4500 -- a global keeps working too\n"
+        "if a == 4500 then addappid(a) end\n");
+    LuaConfig::ParseFile(multi);
+    for (const AppId_t id : { 4001u, 4002u, 4003u, 4999u, 4500u })
+        EXPECT_TRUE(LuaConfig::HasDepot(id, false)) << id;
+    EXPECT_FALSE(LuaConfig::HasDepot(4998, false));
+
+    LuaConfig::UnloadFile(oneLine);
+    LuaConfig::UnloadFile(multi);
+    EXPECT_FALSE(LuaConfig::HasDepot(12345, false));
+    EXPECT_FALSE(LuaConfig::HasDepot(4001, false));
+}
+
+// The statements before the first top-level local keep their own chunks: a failing
+// call there is still skipped, not fatal.
+TEST_F(LuaConfigConcurrency, StatementsBeforeALocalAreStillIsolated) {
+    const std::string file = WriteLua("local_after_error.lua",
+        "no_such_function()\n"
+        "addappid(4101)\n"
+        "local x = 4102\n"
+        "addappid(x)\n"
+        "localish = 4103\n"
+        "addappid(localish)\n");
+    LuaConfig::ParseFile(file);
+    EXPECT_TRUE(LuaConfig::HasDepot(4101, false));
+    EXPECT_TRUE(LuaConfig::HasDepot(4102, false));
+    EXPECT_TRUE(LuaConfig::HasDepot(4103, false));
+    LuaConfig::UnloadFile(file);
+}
+
+// A syntax error after a top-level local loses only the held part, and a reload of such
+// a file keeps the previous version, as for any file that ends mid-statement.
+TEST_F(LuaConfigConcurrency, ASyntaxErrorAfterALocalKeepsThePreviousVersion) {
+    const std::string file = WriteLua("local_broken.lua", "addappid(4201)\n");
+    LuaConfig::ParseFile(file);
+
+    WriteLua("local_broken.lua", "addappid(4202)\nlocal x = 4203\naddappid(x\n");
+    LuaConfig::ParseFile(file);
+    EXPECT_TRUE(LuaConfig::HasDepot(4201, false));
+    EXPECT_FALSE(LuaConfig::HasDepot(4202, false));
+    EXPECT_FALSE(LuaConfig::HasDepot(4203, false));
+    LuaConfig::UnloadFile(file);
+}
+
+// Review finding: a runtime error in the held part used to commit the file without
+// everything after the failing line. The file now counts as incomplete: a reload keeps
+// the previous version, a first load applies what ran before the error.
+TEST_F(LuaConfigConcurrency, ARuntimeErrorAfterALocalKeepsThePreviousVersion) {
+    const std::string file = WriteLua("local_runtime.lua",
+        "local base = 4400\naddappid(base + 1)\naddappid(base + 2)\n");
+    LuaConfig::ParseFile(file);
+    ASSERT_TRUE(LuaConfig::HasDepot(4401, false));
+    ASSERT_TRUE(LuaConfig::HasDepot(4402, false));
+
+    WriteLua("local_runtime.lua",
+        "local base = 4400\naddappid(base + 1)\nno_such_function()\naddappid(base + 2)\n");
+    LuaConfig::ParseFile(file);
+    EXPECT_TRUE(LuaConfig::HasDepot(4401, false));
+    EXPECT_TRUE(LuaConfig::HasDepot(4402, false)) << "the reload dropped the statements after the error";
+    LuaConfig::UnloadFile(file);
+
+    const std::string fresh = WriteLua("local_runtime_first.lua",
+        "local base = 4410\naddappid(base + 1)\nno_such_function()\naddappid(base + 2)\n");
+    LuaConfig::ParseFile(fresh);
+    EXPECT_TRUE(LuaConfig::HasDepot(4411, false));
+    EXPECT_FALSE(LuaConfig::HasDepot(4412, false));
+    LuaConfig::UnloadFile(fresh);
+}
+
+// The first token decides, after any comments on the same line.
+TEST_F(LuaConfigConcurrency, ALocalAfterACommentOnItsLineIsSeen) {
+    const std::string file = WriteLua("local_comments.lua",
+        "--[[x]] local a = 4501\naddappid(a)\n");
+    LuaConfig::ParseFile(file);
+    EXPECT_TRUE(LuaConfig::HasDepot(4501, false));
+    LuaConfig::UnloadFile(file);
+
+    const std::string tricky = WriteLua("local_comments2.lua",
+        "--[==[ ]] still a comment ]==] local b = 4502\naddappid(b)\n");
+    LuaConfig::ParseFile(tricky);
+    EXPECT_TRUE(LuaConfig::HasDepot(4502, false));
+    LuaConfig::UnloadFile(tricky);
+}

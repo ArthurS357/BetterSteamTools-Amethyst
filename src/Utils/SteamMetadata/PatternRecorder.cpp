@@ -73,18 +73,13 @@ std::optional<std::string> BuildFingerprintFile(const std::filesystem::path& dll
         return std::nullopt;
     }
 
-    const std::span<const std::uint8_t> file(*all);
-    const std::optional<PeLayout> layout = ParsePeLayout(file.first(std::min(file.size(), kHeaderWindow)), file.size());
-    if (!layout) return fail("not a PE32+ x64 image with a usable .text and exception directory");
+    const std::optional<PatternMigrateLogic::ImageView> img = MakeImageView(*all, why);
+    if (!img) {
+        if (error) *error = why;
+        return std::nullopt;
+    }
 
-    // ParsePeLayout checked both ranges against the file size.
-    PatternMigrateLogic::ImageView img;
-    img.textRva = layout->text.rva;
-    img.text = file.subspan(static_cast<std::size_t>(layout->text.fileOffset), layout->text.size);
-    img.pdata = PatternMigrateLogic::ParsePdata(
-        file.subspan(static_cast<std::size_t>(layout->pdata.fileOffset), layout->pdata.size));
-
-    const RecordedSet set = RecordFunctions(img, resolved);
+    const RecordedSet set = RecordFunctions(*img, resolved);
     if (set.fps.empty()) return fail("no function could be fingerprinted");
     return SerializeFingerprints(component, sha256, set);
 }

@@ -349,7 +349,9 @@ namespace {
         EXPECT_EQ(r.reason, ManualReason::NotInPdata);
     }
 
-    TEST(PatternMigrateOne, ALeafWithoutRecordedPdataIsNeverAutoAccepted) {
+    TEST(PatternMigrateOne, ALeafWhoseNewMatchHasAPdataEntryIsNotAccepted) {
+        // v1.7.0 changed the reason: a leaf can migrate now, but only to a place no
+        // .pdata function covers. The new build giving it an entry means it changed.
         Img old;
         const std::uint32_t f = old.Add(Func(kSeedF, 100), /*inPdata=*/false);
         const auto fp = BuildFingerprint(old.View(), "F", f, {}).value();
@@ -358,8 +360,325 @@ namespace {
         const std::uint32_t g = nw.Add(Func(kSeedF, 100));           // new build does have an entry
         const MigrationResult r = MigrateOne(nw.View(), fp, {});
         EXPECT_EQ(r.verdict, Verdict::NeedsManual);
-        EXPECT_EQ(r.reason, ManualReason::NoOldPdata);
+        EXPECT_EQ(r.reason, ManualReason::LeafNotIsolated);
         EXPECT_EQ(r.rva, g);
+    }
+
+    // ── leaf functions (v1.7.0; GetPipeClient, GetAppIDForCurrentPipe) ──
+
+    // Old build: A, then the leaf F after A's int3 padding. Returns F's fingerprint.
+    FunctionFingerprint RecordLeafF() {
+        Img old;
+        old.Add(Func(kSeedA, 100));
+        const std::uint32_t f = old.Add(Func(kSeedF, 100), /*inPdata=*/false);
+        return BuildFingerprint(old.View(), "F", f, {}).value();
+    }
+
+    TEST(PatternMigrateLeaf, ALeafAfterPaddingAndOutsideEveryFunctionMigrates) {
+        const FunctionFingerprint fp = RecordLeafF();
+        ASSERT_FALSE(fp.hasPdata);
+        ASSERT_EQ(fp.matchCountOld, 1u);
+
+        Img nw;
+        nw.Add(Func(0x01010101, 70));                                // everything shifts
+        nw.Add(Func(kSeedA, 100));
+        const std::uint32_t g = nw.Add(Func(kSeedF, 100), /*inPdata=*/false);
+        const MigrationResult r = MigrateOne(nw.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::Migrated);
+        EXPECT_EQ(r.rva, g);
+        EXPECT_EQ(r.newSize, 0u);
+    }
+
+    TEST(PatternMigrateLeaf, ALeafRightAfterARetMigrates) {
+        const FunctionFingerprint fp = RecordLeafF();
+        Img nw;
+        nw.Add(Func(kSeedA, 112));                                   // ends in C3 at the 16-byte boundary
+        const std::uint32_t g = nw.Add(Func(kSeedF, 100), /*inPdata=*/false);
+        ASSERT_EQ(nw.text[g - kTextRva - 1], 0xC3);
+        EXPECT_EQ(MigrateOne(nw.View(), fp, {}).verdict, Verdict::Migrated);
+    }
+
+    TEST(PatternMigrateLeaf, ALeafMatchInsideAFunctionOrItsChainIsRefused) {
+        const FunctionFingerprint fp = RecordLeafF();
+
+        Img inside;
+        inside.Add(Func(kSeedA, 100));
+        const std::uint32_t g = inside.Add(Func(kSeedF, 100), /*inPdata=*/false);
+        inside.pdata.push_back({ g - 16, g + 100 });
+        MigrationResult r = MigrateOne(inside.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::NeedsManual);
+        EXPECT_EQ(r.reason, ManualReason::LeafNotIsolated);
+
+        Img chained;                                                 // covered only by a folded chain
+        chained.Add(Func(kSeedA, 100));
+        const std::uint32_t h = chained.Add(Func(kSeedF, 100), /*inPdata=*/false);
+        chained.pdata.push_back({ h - 16, h - 8, h + 100 });
+        r = MigrateOne(chained.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::NeedsManual);
+        EXPECT_EQ(r.reason, ManualReason::LeafNotIsolated);
+    }
+
+    TEST(PatternMigrateLeaf, ALeafMatchNotAfterPaddingOrRetIsRefused) {
+        const FunctionFingerprint fp = RecordLeafF();
+        Img nw;
+        nw.Add(Bytes(16, 0x90), /*inPdata=*/false);                  // code runs straight into it
+        nw.Add(Func(kSeedF, 100), /*inPdata=*/false);
+        const MigrationResult r = MigrateOne(nw.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::NeedsManual);
+        EXPECT_EQ(r.reason, ManualReason::LeafNotIsolated);
+
+        Img first;                                                   // at the very start of .text
+        first.Add(Func(kSeedF, 100), /*inPdata=*/false);
+        EXPECT_EQ(MigrateOne(first.View(), fp, {}).reason, ManualReason::LeafNotIsolated);
+    }
+
+    TEST(PatternMigrateLeaf, ALeafThatWasAmbiguousInTheRecordedBuildIsRefused) {
+        Img old;
+        old.Add(Func(kSeedA, 100));
+        const std::uint32_t f = old.Add(Func(kSeedF, 100), /*inPdata=*/false);
+        old.Add(Func(kSeedF, 100), /*inPdata=*/false);               // a twin in the old build
+        const auto fp = BuildFingerprint(old.View(), "F", f, {}).value();
+        ASSERT_EQ(fp.matchCountOld, 2u);
+
+        Img nw;                                                      // unique in the new one
+        nw.Add(Func(kSeedA, 100));
+        nw.Add(Func(kSeedF, 100), /*inPdata=*/false);
+        const MigrationResult r = MigrateOne(nw.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::NeedsManual);
+        EXPECT_EQ(r.reason, ManualReason::AmbiguousWhenRecorded);
+    }
+
+    TEST(PatternMigrateLeaf, ALeafNeedsTwiceTheFixedBytes) {
+        const Bytes head = Func(kSeedF, 100);
+        Bytes small(head.begin(), head.begin() + 20);                // 20 fixed bytes, then ret
+        small.push_back(0xC3);
+        Img img;
+        img.Add(Func(kSeedA, 100));
+        const std::uint32_t t = img.Add(small, /*inPdata=*/false);   // last in .text: nothing after it
+        const auto fp = BuildFingerprint(img.View(), "T", t, {}).value();
+        ASSERT_GE(CountFixed(fp.mask), kMinFixedBytes);
+        ASSERT_LT(CountFixed(fp.mask), kMinFixedBytesLeaf);
+
+        const MigrationResult r = MigrateOne(img.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::NeedsManual);
+        EXPECT_EQ(r.reason, ManualReason::WeakFingerprint);
+        EXPECT_EQ(r.matchCount, 1u);
+    }
+
+    TEST(PatternMigrateLeaf, PaddingAndTheNextFunctionDoNotCountAsTheLeafsBytes) {
+        const Bytes head = Func(kSeedF, 100);
+        Bytes small(head.begin(), head.begin() + 20);                // 20 fixed bytes, then ret
+        small.push_back(0xC3);
+        Img img;
+        img.Add(Func(kSeedA, 100));
+        const std::uint32_t t = img.Add(small, /*inPdata=*/false);
+        img.Add(Func(kSeedB, 100));                                  // int3 padding, then a neighbour
+        const auto fp = BuildFingerprint(img.View(), "T", t, {}).value();
+        ASSERT_GE(CountFixed(fp.mask), kMinFixedBytesLeaf);          // the whole prefix would pass
+        EXPECT_EQ(FixedBytesToFirstRet(fp), 21u);
+
+        const MigrationResult r = MigrateOne(img.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::NeedsManual);
+        EXPECT_EQ(r.reason, ManualReason::WeakFingerprint);
+    }
+
+    // ── recorded-build uniqueness (v1.7.0, review finding) ───────────
+
+    TEST(PatternMigrateOne, APrefixWithATwinInTheRecordedBuildIsNeverAccepted) {
+        // The old build has F and an identical twin; the new build only one copy. The
+        // single match may be the twin: size and anchors cannot tell them apart.
+        Img old;
+        old.Add(Func(kSeedA, 100));
+        const std::uint32_t f = old.Add(Func(kSeedF, 100));
+        old.Add(Func(kSeedF, 100));
+        const auto fp = BuildFingerprint(old.View(), "F", f, {}).value();
+        ASSERT_EQ(fp.matchCountOld, 2u);
+
+        Img nw;
+        nw.Add(Func(kSeedA, 100));
+        const std::uint32_t g = nw.Add(Func(kSeedF, 100));
+        const MigrationResult r = MigrateOne(nw.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::NeedsManual);
+        EXPECT_EQ(r.reason, ManualReason::AmbiguousWhenRecorded);
+        EXPECT_EQ(r.rva, g);
+
+        FunctionFingerprint noCount = fp;                            // a file without `matches`
+        noCount.matchCountOld = 0;
+        EXPECT_EQ(MigrateOne(nw.View(), noCount, {}).reason, ManualReason::AmbiguousWhenRecorded);
+    }
+
+    // ── chained unwind (v1.7.0; BBuildAndAsyncSendFrame) ─────────────
+
+    TEST(PatternMigrateChain, ARecordedPrefixLongerThanTheCandidatesCodeIsRefused) {
+        Img old;
+        old.Add(Func(kSeedA, 100));
+        const std::uint32_t f = old.Add(Func(kSeedF, 100));
+        old.pdata.back().end = f + 15;
+        old.pdata.back().chainEnd = f + 100;
+        const auto fp = BuildFingerprint(old.View(), "F", f, {}).value();
+        ASSERT_EQ(fp.bytes.size(), kPrefixLen);
+
+        Img nw;                                                      // same bytes, but its code ends at 15
+        nw.Add(Func(kSeedA, 100));
+        const std::uint32_t g = nw.Add(Func(kSeedF, 100));
+        nw.pdata.back().end = g + 15;
+        const MigrationResult r = MigrateOne(nw.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::SizeMismatch);
+    }
+
+    TEST(PatternMigrateChain, APrefixPastThePrimaryEntryNeedsTheLeafMinimum) {
+        const Bytes head = Func(kSeedF, 100);
+        Bytes small(head.begin(), head.begin() + 20);                // 15-byte prologue + mov eax, imm32
+        small.push_back(0xC3);
+        Img img;
+        img.Add(Func(kSeedA, 100));
+        const std::uint32_t t = img.Add(small);
+        img.pdata.back().end = t + 15;
+        img.pdata.back().chainEnd = t + 21;
+        const auto fp = BuildFingerprint(img.View(), "T", t, {}).value();
+        ASSERT_EQ(fp.bytes.size(), 21u);
+        ASSERT_LT(CountFixed(fp.mask), kMinFixedBytesLeaf);
+
+        const MigrationResult r = MigrateOne(img.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::NeedsManual);
+        EXPECT_EQ(r.reason, ManualReason::WeakFingerprint);
+    }
+
+    TEST(PatternMigrateChain, ParsePdataDropsOverlappingEntries) {
+        Bytes raw(12 * 3, 0);
+        const auto entry = [&raw](std::size_t i, std::uint32_t b, std::uint32_t e) {
+            Put32(raw, i * 12, b);
+            Put32(raw, i * 12 + 4, e);
+            Put32(raw, i * 12 + 8, 0x9000);
+        };
+        entry(0, 0x1000, 0x1100);
+        entry(1, 0x1050, 0x1060);                            // inside the first: forged
+        entry(2, 0x1100, 0x1110);                            // touching is fine
+        const std::vector<RuntimeFunction> p = ParsePdata(raw);
+        ASSERT_EQ(p.size(), 2u);
+        EXPECT_EQ(p[1].begin, 0x1100u);
+        EXPECT_TRUE(InsideAnyFunction(p, 0x1080));           // not hidden by the forged entry
+        EXPECT_FALSE(FunctionBeginningAt(p, 0x1050).has_value());
+    }
+
+    TEST(PatternMigrateChain, ParsePdataFoldsOnlyContiguousChainedEntries) {
+        Bytes raw(12 * 5, 0);
+        const auto entry = [&raw](std::size_t i, std::uint32_t b, std::uint32_t e, std::uint32_t unwind) {
+            Put32(raw, i * 12, b);
+            Put32(raw, i * 12 + 4, e);
+            Put32(raw, i * 12 + 8, unwind);
+        };
+        entry(0, 0x1000, 0x100F, 0x9000);                    // primary
+        entry(1, 0x100F, 0x1080, 0x9010);                    // chained to 0x1000, contiguous
+        entry(2, 0x1080, 0x1090, 0x9020);                    // chained to 0x1000, contiguous
+        entry(3, 0x2000, 0x2010, 0x9030);                    // chained to 0x1000, a cold block
+        entry(4, 0x3000, 0x3010, 0x9040);                    // chained to a primary that is not there
+        const ChainedToFn chainedTo = [](std::uint32_t unwind) -> std::optional<std::uint32_t> {
+            if (unwind == 0x9010 || unwind == 0x9020 || unwind == 0x9030) return 0x1000;
+            if (unwind == 0x9040) return 0x2FF0;
+            return std::nullopt;
+        };
+
+        const std::vector<RuntimeFunction> p = ParsePdata(raw, chainedTo);
+        ASSERT_EQ(p.size(), 3u);
+        EXPECT_EQ(p[0].begin, 0x1000u);
+        EXPECT_EQ(p[0].end, 0x100Fu);                        // the size check still sees the primary
+        EXPECT_EQ(p[0].ExtentEnd(), 0x1090u);
+        EXPECT_EQ(p[1].begin, 0x2000u);
+        EXPECT_EQ(p[1].ExtentEnd(), 0x2010u);
+        EXPECT_EQ(p[2].begin, 0x3000u);
+        EXPECT_FALSE(FunctionBeginningAt(p, 0x100F).has_value());   // a chunk is not a function begin
+        EXPECT_TRUE(InsideAnyFunction(p, 0x1050));
+        EXPECT_TRUE(InsideAnyFunction(p, 0x1000));
+        EXPECT_FALSE(InsideAnyFunction(p, 0x1090));
+        EXPECT_FALSE(InsideAnyFunction(p, 0x0FFF));
+
+        EXPECT_EQ(ParsePdata(raw).size(), 5u);               // no resolver: every entry on its own
+    }
+
+    TEST(PatternMigrateChain, AShrinkWrappedFunctionIsFingerprintedPastItsPrimaryEntry) {
+        // Func's first 15 bytes are exactly its prologue (2 saves, push, sub rsp): MSVC
+        // gives such a function a 15-byte primary entry and chains the body to it.
+        const auto shrinkWrap = [](Img& img, std::uint32_t f, bool chained) {
+            img.pdata.back().end = f + 15;
+            img.pdata.back().chainEnd = chained ? f + 100 : 0;
+        };
+        Img old;
+        old.Add(Func(kSeedA, 100));
+        const std::uint32_t f = old.Add(Func(kSeedF, 100));
+        shrinkWrap(old, f, /*chained=*/false);
+        const auto weak = BuildFingerprint(old.View(), "F", f, {}).value();
+        EXPECT_EQ(weak.bytes.size(), 15u);                   // what v1.6.0 recorded
+        EXPECT_EQ(MigrateOne(old.View(), weak, {}).reason, ManualReason::WeakFingerprint);
+
+        shrinkWrap(old, f, /*chained=*/true);
+        const auto fp = BuildFingerprint(old.View(), "F", f, {}).value();
+        EXPECT_EQ(fp.funcSize, 15u);
+        EXPECT_EQ(fp.bytes.size(), kPrefixLen);
+
+        Img nw;
+        nw.Add(Func(0x01010101, 70));
+        nw.Add(Func(kSeedA, 100));
+        const std::uint32_t g = nw.Add(Func(kSeedF, 100));
+        shrinkWrap(nw, g, /*chained=*/true);
+        const MigrationResult r = MigrateOne(nw.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::Migrated);
+        EXPECT_EQ(r.rva, g);
+        EXPECT_EQ(r.newSize, 15u);
+    }
+
+    // ── adaptive prefix (v1.7.0; CUtlMemoryGrow) ─────────────────────
+
+    // A template instance: Func's head, nops, and `mov eax, tag` at offset 150 (where
+    // CUtlMemory<T>::Grow differs: sizeof(T)). tag 0 = no distinguishing instruction.
+    Bytes Instance(std::uint32_t tag) {
+        Bytes b = Func(kSeedF, 300);
+        if (tag != 0) {
+            b[150] = 0xB8;
+            Put32(b, 151, tag);
+        }
+        return b;
+    }
+
+    TEST(PatternMigratePrefix, AnAmbiguousPrefixGrowsUntilUniqueAndMigrates) {
+        Img old;
+        std::uint32_t target = 0;
+        for (std::uint32_t i = 1; i <= 5; ++i) {
+            const std::uint32_t at = old.Add(Instance(0x1000 + i));
+            if (i == 3) target = at;
+        }
+        const auto fp = BuildFingerprint(old.View(), "G", target, {}).value();
+        EXPECT_EQ(fp.matchCountOld, 1u);
+        EXPECT_GT(fp.bytes.size(), 155u);                    // reaches the distinguishing mov
+        EXPECT_LE(fp.bytes.size(), kMaxPrefixLen + 15);
+
+        Img nw;
+        nw.Add(Func(0x01010101, 70));
+        std::uint32_t want = 0;
+        for (std::uint32_t i = 5; i >= 1; --i) {             // another order, shifted
+            const std::uint32_t at = nw.Add(Instance(0x1000 + i));
+            if (i == 3) want = at;
+        }
+        const MigrationResult r = MigrateOne(nw.View(), fp, {});
+        EXPECT_EQ(r.verdict, Verdict::Migrated);
+        EXPECT_EQ(r.rva, want);
+    }
+
+    TEST(PatternMigratePrefix, TrulyIdenticalInstancesStayAmbiguous) {
+        Img old;
+        const std::uint32_t first = old.Add(Instance(0));
+        old.Add(Instance(0));
+        const auto fp = BuildFingerprint(old.View(), "G", first, {}).value();
+        EXPECT_EQ(fp.matchCountOld, 2u);
+        EXPECT_LE(fp.bytes.size(), kMaxPrefixLen + 15);
+        EXPECT_EQ(MigrateOne(old.View(), fp, {}).verdict, Verdict::Ambiguous);
+    }
+
+    TEST(PatternMigratePrefix, AUniquePrefixStaysAtTheDefaultLength) {
+        Img old;
+        old.Add(Instance(0x1001));
+        const std::uint32_t f = old.Add(Func(kSeedA, 300));
+        EXPECT_EQ(BuildFingerprint(old.View(), "F", f, {}).value().bytes.size(), kPrefixLen);
     }
 
     TEST(PatternMigrateOne, AFingerprintWithTooFewFixedBytesIsNotSearchedFor) {
@@ -569,14 +888,17 @@ namespace {
         EXPECT_EQ(ToString(Verdict::NeedsManual), "needs manual");
         EXPECT_EQ(ToString(ManualReason::None), "");
         EXPECT_NE(ToString(ManualReason::NotInPdata), "");
-        EXPECT_NE(ToString(ManualReason::NoOldPdata), "");
+        EXPECT_NE(ToString(ManualReason::AmbiguousWhenRecorded), "");
         EXPECT_NE(ToString(ManualReason::WeakFingerprint), "");
+        EXPECT_NE(ToString(ManualReason::LeafNotIsolated), "");
     }
 
     TEST(PatternMigrateConstants, MatchTheRoadmap) {
         static_assert(kPrefixLen == 64);
         static_assert(kSizeTolerancePercent == 25);
         static_assert(kMinFixedBytes == 16);
+        static_assert(kMinFixedBytesLeaf == 2 * kMinFixedBytes);
+        static_assert(kMaxPrefixLen % kPrefixStep == 0 && kMaxPrefixLen > kPrefixLen);
         static_assert(kHeadLen > kPrefixLen);        // the synthetic head covers the whole prefix
         SUCCEED();
     }

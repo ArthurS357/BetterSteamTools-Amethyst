@@ -881,6 +881,18 @@ struct RecordJob {
     std::vector<PatternMigrateLogic::NamedRva> resolved;  // a copy: the worker shares nothing with the hooks
 };
 
+// v1.7.0: an existing fingerprint counts only when the current engine wrote it; one from
+// an older engine is recorded again, over it, for the same build.
+bool CurrentFingerprintExists(const std::filesystem::path& target)
+{
+    std::ifstream in(target, std::ios::binary);
+    if (!in) return false;
+    std::string head(1024, '\0');
+    in.read(head.data(), static_cast<std::streamsize>(head.size()));
+    head.resize(static_cast<std::size_t>(in.gcount()));
+    return PatternRecorderLogic::IsCurrentEngine(head);
+}
+
 void RecordOne(const RecordJob& job)
 {
     const auto start = std::chrono::steady_clock::now();
@@ -963,12 +975,11 @@ void StartShadowRecording()
         job.resolved  = std::move(s.resolved);
         job.target    = RemoteToml::CachePathFor(RemoteToml::Request{ "fingerprint", s.component, s.dllPath }, s.sha256);
 
-        std::error_code ec;
         const PatternRecorderLogic::Decision decision = PatternRecorderLogic::Decide({
             .enabled        = true,
             .requiredMisses = s.requiredMisses,
             .resolvedCount  = job.resolved.size(),
-            .fileExists     = std::filesystem::exists(job.target, ec),
+            .fileExists     = CurrentFingerprintExists(job.target),
         });
         if (decision != PatternRecorderLogic::Decision::Record) {
             LOG_INFO("PatternRecorder: {} skipped: {}", s.component, PatternRecorderLogic::ToString(decision));
