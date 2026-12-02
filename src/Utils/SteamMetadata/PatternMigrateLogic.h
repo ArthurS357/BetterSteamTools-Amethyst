@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
@@ -20,10 +22,13 @@
 // Nothing here is used at runtime yet. A wrong answer would hook the wrong function
 // and can crash Steam, so the engine only ever says "migrated" when ALL of these hold:
 //   1. the masked prefix has enough fixed bytes (kMinFixedBytes) to mean something;
-//   2. it matches exactly once in .text (more than once is "ambiguous");
-//   3. the match starts exactly at a .pdata function begin (never guessed for leaf
-//      functions without an unwind entry: those are "needs manual");
-//   4. the function size differs from the recorded one by at most 25%;
+//   2. it matches exactly once in .text (more than once is "ambiguous"), and it matched
+//      exactly once in the recorded build too (v1.7.0: else its twin may be the match);
+//   3. the match starts exactly at a .pdata function begin. A leaf function (no unwind
+//      entry, v1.7.0) instead needs kMinFixedBytesLeaf fixed bytes, a prefix that was
+//      unique in the recorded build too, and a match outside every .pdata function and
+//      right after int3 padding or a ret; it has no size, so 4 is skipped for it;
+//   4. the function size (primary .pdata entry) differs from the recorded one by at most 25%;
 //   5. the already-migrated functions it calls are exactly the ones the old function
 //      called (the "anchors"): a different callee set rejects a same-sized neighbour.
 // The caller still reviews the output and the existing H-1/H-1b checks (RVA inside the
@@ -42,8 +47,14 @@ namespace PatternMigrateLogic {
     // Recorded prefix length. The last instruction that starts before it is included
     // whole, so a prefix can be up to 14 bytes longer.
     inline constexpr std::size_t kPrefixLen = 64;
+    // v1.7.0: a prefix that is ambiguous in its own build grows by kPrefixStep up to this
+    // (BuildFingerprint). The same "up to 14 bytes longer" rule applies.
+    inline constexpr std::size_t kMaxPrefixLen = 256;
+    inline constexpr std::size_t kPrefixStep = 64;
     // Fewer fixed bytes than this match too many places to mean anything.
     inline constexpr std::size_t kMinFixedBytes = 16;
+    // A leaf function (no .pdata entry) has no size to check, so it needs twice that.
+    inline constexpr std::size_t kMinFixedBytesLeaf = 32;
     // MigrationResult::candidates keeps at most this many matches (matchCount is exact).
     inline constexpr std::size_t kMaxCandidates = 16;
     // Largest accepted size change, in percent of the recorded size (inclusive).
@@ -272,14 +283,28 @@ namespace PatternMigrateLogic {
 
     struct RuntimeFunction {
         std::uint32_t begin = 0;    // RVA, inclusive
-        std::uint32_t end = 0;      // RVA, exclusive
+        std::uint32_t end = 0;      // RVA, exclusive: end of the primary entry (what the size check compares)
+        // v1.7.0: end of the code the function owns, i.e. the last chained entry that
+        // continues it without a gap (MSVC splits a shrink-wrapped function into a short
+        // primary entry plus UNW_FLAG_CHAININFO entries). 0 = no chain, same as `end`.
+        std::uint32_t chainEnd = 0;
+
+        [[nodiscard]] constexpr std::uint32_t ExtentEnd() const noexcept { return chainEnd > end ? chainEnd : end; }
     };
+
+    // Answers, for the unwind-info RVA of a .pdata entry, the begin RVA of the primary
+    // entry it is chained to (UNW_FLAG_CHAININFO), or nullopt for a primary entry or
+    // anything it cannot read.
+    using ChainedToFn = std::function<std::optional<std::uint32_t>(std::uint32_t unwindRva)>;
 
     // Parses a raw .pdata section: 12-byte RUNTIME_FUNCTION entries (begin, end, unwind).
     // Entries with begin == 0 or begin >= end (padding, terminators, garbage) and a
     // trailing partial entry are dropped. Sorted by begin; on a duplicate begin the first
-    // is kept. Chained unwind info is not followed: each entry stands on its own.
-    [[nodiscard]] inline std::vector<RuntimeFunction> ParsePdata(std::span<const std::uint8_t> raw)
+    // is kept. With `chainedTo`, a chained entry that starts exactly where its primary's
+    // code ends is folded into it (chainEnd) and is no longer a function begin of its own;
+    // a chained entry anywhere else (a cold block) stays a separate entry, as before.
+    [[nodiscard]] inline std::vector<RuntimeFunction> ParsePdata(std::span<const std::uint8_t> raw,
+                                                                 const ChainedToFn& chainedTo = {})
     {
         constexpr std::size_t kEntry = 12;
         const auto rd = [&raw](std::size_t off) {
@@ -288,18 +313,33 @@ namespace PatternMigrateLogic {
                    (static_cast<std::uint32_t>(raw[off + 2]) << 16) |
                    (static_cast<std::uint32_t>(raw[off + 3]) << 24);
         };
-        std::vector<RuntimeFunction> out;
-        out.reserve(raw.size() / kEntry);
+        struct Entry {
+            RuntimeFunction f;
+            std::optional<std::uint32_t> primary;
+        };
+        std::vector<Entry> all;
+        all.reserve(raw.size() / kEntry);
         for (std::size_t off = 0; off + kEntry <= raw.size(); off += kEntry) {
             const RuntimeFunction f{ rd(off), rd(off + 4) };
             if (f.begin == 0 || f.begin >= f.end) continue;
-            out.push_back(f);
+            all.push_back({ f, chainedTo ? chainedTo(rd(off + 8)) : std::nullopt });
         }
-        std::stable_sort(out.begin(), out.end(),
-                         [](const RuntimeFunction& a, const RuntimeFunction& b) { return a.begin < b.begin; });
-        out.erase(std::unique(out.begin(), out.end(),
-                              [](const RuntimeFunction& a, const RuntimeFunction& b) { return a.begin == b.begin; }),
-                  out.end());
+        std::stable_sort(all.begin(), all.end(), [](const Entry& a, const Entry& b) { return a.f.begin < b.f.begin; });
+
+        std::vector<RuntimeFunction> out;
+        out.reserve(all.size());
+        for (const Entry& e : all) {
+            if (!out.empty() && out.back().begin == e.f.begin) continue;        // duplicate begin: first kept
+            if (e.primary && !out.empty() && out.back().begin == *e.primary && *e.primary != e.f.begin &&
+                out.back().ExtentEnd() == e.f.begin) {
+                out.back().chainEnd = e.f.end;
+                continue;
+            }
+            // Overlapping entries do not occur in a real image; dropping the later one
+            // keeps InsideAnyFunction (which looks only at the entry before) honest.
+            if (!out.empty() && e.f.begin < out.back().ExtentEnd()) continue;
+            out.push_back(e.f);
+        }
         return out;
     }
 
@@ -311,6 +351,14 @@ namespace PatternMigrateLogic {
                                          [](const RuntimeFunction& f, std::uint32_t v) { return f.begin < v; });
         if (it == pdata.end() || it->begin != rva) return std::nullopt;
         return *it;
+    }
+
+    // True when `rva` lies in the code of some .pdata function, its begin included.
+    [[nodiscard]] inline bool InsideAnyFunction(const std::vector<RuntimeFunction>& pdata, std::uint32_t rva)
+    {
+        const auto it = std::upper_bound(pdata.begin(), pdata.end(), rva,
+                                         [](std::uint32_t v, const RuntimeFunction& f) { return v < f.begin; });
+        return it != pdata.begin() && rva < std::prev(it)->ExtentEnd();
     }
 
     struct ImageView {
@@ -406,10 +454,23 @@ namespace PatternMigrateLogic {
         const std::optional<RuntimeFunction> fn = FunctionBeginningAt(img.pdata, rva);
         fp.hasPdata = fn.has_value();
         fp.funcSize = fn ? fn->end - fn->begin : 0;
-        // With a .pdata entry the function's own bytes bound the prefix. Without one the
-        // end is unknown: take the plain prefix; the result is "needs manual" anyway.
-        const std::size_t limit = fn ? static_cast<std::size_t>(fp.funcSize) : kPrefixLen + 15;
-        const MaskedPrefix mp = MaskPrefix(CodeAt(img, rva, limit), rva, kPrefixLen);
+        // With a .pdata entry the function's own bytes (its chained continuation
+        // included) bound the prefix. Without one (a leaf) the end is unknown: take the
+        // plain prefix; MigrateOne then applies the stricter leaf rule.
+        const std::size_t limit = fn ? static_cast<std::size_t>(fn->ExtentEnd() - fn->begin) : kPrefixLen + 15;
+        const std::span<const std::uint8_t> code = CodeAt(img, rva, limit);
+        MaskedPrefix mp = MaskPrefix(code, rva, kPrefixLen);
+        std::size_t matches = ScanText(img, mp.bytes, mp.mask).count;
+        // v1.7.0: a prefix that is not unique even in the build it was recorded from
+        // (identical template instances: CUtlMemory<T>::Grow has 27 in steamclient64)
+        // grows, inside the function's own code only, until it is unique or reaches
+        // kMaxPrefixLen. MigrateOne compares exactly as many bytes as were recorded.
+        for (std::size_t len = kPrefixLen + kPrefixStep;
+             matches > 1 && fn && mp.complete && mp.bytes.size() < code.size() && len <= kMaxPrefixLen;
+             len += kPrefixStep) {
+            mp = MaskPrefix(code, rva, len);
+            matches = ScanText(img, mp.bytes, mp.mask).count;
+        }
 
         fp.name = std::move(name);
         fp.rva = rva;
@@ -417,7 +478,7 @@ namespace PatternMigrateLogic {
         fp.mask = mp.mask;
         fp.decodeComplete = mp.complete;
         fp.calls = NamesOfTargets(mp.callTargets, known, fp.name);
-        fp.matchCountOld = static_cast<std::uint32_t>(ScanText(img, fp.bytes, fp.mask).count);
+        fp.matchCountOld = static_cast<std::uint32_t>(matches);
         return fp;
     }
 
@@ -432,9 +493,12 @@ namespace PatternMigrateLogic {
 
     enum class ManualReason {
         None,
-        WeakFingerprint,    // fewer than kMinFixedBytes fixed bytes
-        NoOldPdata,         // the recorded function had no .pdata entry: size cannot be checked
-        NotInPdata,         // the match does not start at a .pdata function begin
+        WeakFingerprint,        // fewer than kMinFixedBytes fixed bytes (kMinFixedBytesLeaf for a
+                                // leaf or a prefix past a chained function's primary entry)
+        AmbiguousWhenRecorded,  // the prefix was not unique in the recorded build (v1.7.0; was
+                                // NoOldPdata, which refused every leaf)
+        NotInPdata,             // the match does not start at a .pdata function begin
+        LeafNotIsolated,    // leaf match inside a .pdata function, or not right after padding/ret
     };
 
     struct MigrationResult {
@@ -465,10 +529,36 @@ namespace PatternMigrateLogic {
         switch (r) {
             case ManualReason::None:            return "";
             case ManualReason::WeakFingerprint: return "fingerprint too short";
-            case ManualReason::NoOldPdata:      return "no .pdata entry in the recorded build";
+            case ManualReason::AmbiguousWhenRecorded: return "the prefix was not unique in the recorded build";
             case ManualReason::NotInPdata:      return "match is not at a .pdata function begin";
+            case ManualReason::LeafNotIsolated: return "leaf match is inside a function or not after padding";
         }
         return "unknown";
+    }
+
+    // Fixed bytes of the prefix up to and including its first C3/CC byte: a leaf's
+    // recorded prefix runs on into int3 padding and the next function, which say nothing
+    // about the leaf. A C3 inside an operand stops the count early: fewer, never more.
+    [[nodiscard]] inline std::size_t FixedBytesToFirstRet(const FunctionFingerprint& fp) noexcept
+    {
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < fp.bytes.size() && i < fp.mask.size(); ++i) {
+            if (fp.mask[i] == 0) continue;
+            ++n;
+            if (fp.bytes[i] == 0xC3 || fp.bytes[i] == 0xCC) break;
+        }
+        return n;
+    }
+
+    // The leaf rule of MigrateOne; None when every check holds. `rva` is the single match.
+    [[nodiscard]] inline ManualReason LeafEvidence(const ImageView& img, const FunctionFingerprint& fp,
+                                                   std::uint32_t rva)
+    {
+        if (FixedBytesToFirstRet(fp) < kMinFixedBytesLeaf) return ManualReason::WeakFingerprint;
+        if (InsideAnyFunction(img.pdata, rva) || rva <= img.textRva) return ManualReason::LeafNotIsolated;
+        const std::span<const std::uint8_t> before = CodeAt(img, rva - 1, 1);
+        if (before.empty() || (before[0] != 0xCC && before[0] != 0xC3)) return ManualReason::LeafNotIsolated;
+        return ManualReason::None;
     }
 
     // One function against one image. `knownNew` is what has already been migrated in
@@ -496,30 +586,65 @@ namespace PatternMigrateLogic {
         }
         r.rva = s.rvas.front();
 
-        if (!fp.hasPdata || fp.funcSize == 0) {
+        // v1.7.0: a prefix that was not unique in the build it was recorded from proves
+        // nothing: with its twin elsewhere, a single match in the new build may well be
+        // the twin. A file without `matches` (not written by the recorder) reads as 0.
+        if (fp.matchCountOld != 1) {
             r.verdict = Verdict::NeedsManual;
-            r.reason = ManualReason::NoOldPdata;
-            return r;
-        }
-        const std::optional<RuntimeFunction> fn = FunctionBeginningAt(img.pdata, r.rva);
-        if (!fn) {
-            r.verdict = Verdict::NeedsManual;
-            r.reason = ManualReason::NotInPdata;
+            r.reason = ManualReason::AmbiguousWhenRecorded;
             return r;
         }
 
-        r.newSize = fn->end - fn->begin;
-        const std::uint64_t oldSize = fp.funcSize;
-        const std::uint64_t diff = r.newSize > oldSize ? r.newSize - oldSize : oldSize - r.newSize;
-        if (diff * 100 > oldSize * kSizeTolerancePercent) {
-            r.verdict = Verdict::SizeMismatch;
-            return r;
+        std::size_t candLimit = 0;
+        if (!fp.hasPdata || fp.funcSize == 0) {
+            // A leaf function (no unwind entry, v1.7.0): there is no size to compare, so
+            // the evidence must come from elsewhere, and all of it must hold:
+            //   - kMinFixedBytesLeaf fixed bytes up to its first ret or int3 (padding
+            //     and the next function do not count);
+            //   - the match is not inside any .pdata function (a leaf never is) and sits
+            //     right after int3 padding or a ret (a function start, not mid-code).
+            const ManualReason why = LeafEvidence(img, fp, r.rva);
+            if (why != ManualReason::None) {
+                r.verdict = Verdict::NeedsManual;
+                r.reason = why;
+                return r;
+            }
+            candLimit = kPrefixLen + 15;
+        } else {
+            const std::optional<RuntimeFunction> fn = FunctionBeginningAt(img.pdata, r.rva);
+            if (!fn) {
+                r.verdict = Verdict::NeedsManual;
+                r.reason = ManualReason::NotInPdata;
+                return r;
+            }
+
+            r.newSize = fn->end - fn->begin;
+            const std::uint64_t oldSize = fp.funcSize;
+            const std::uint64_t diff = r.newSize > oldSize ? r.newSize - oldSize : oldSize - r.newSize;
+            if (diff * 100 > oldSize * kSizeTolerancePercent) {
+                r.verdict = Verdict::SizeMismatch;
+                return r;
+            }
+            candLimit = fn->ExtentEnd() - fn->begin;
+            // The recorded prefix never ran past its own function: one that runs past the
+            // candidate's code (into padding or a neighbour) is another function.
+            if (fp.bytes.size() > candLimit) {
+                r.verdict = Verdict::SizeMismatch;
+                return r;
+            }
+            // A prefix that reaches past the primary entry (a chained function) is checked
+            // against a primary of a dozen bytes, which says little: ask as much as of a leaf.
+            if (fp.bytes.size() > fp.funcSize && CountFixed(fp.mask) < kMinFixedBytesLeaf) {
+                r.verdict = Verdict::NeedsManual;
+                r.reason = ManualReason::WeakFingerprint;
+                return r;
+            }
         }
 
         // Anchors: the functions already migrated that the recorded one called must be
         // exactly the ones the candidate calls. Callees not migrated yet cannot be
         // checked; they are counted, not trusted.
-        const MaskedPrefix cand = MaskPrefix(CodeAt(img, r.rva, r.newSize), r.rva, fp.bytes.size());
+        const MaskedPrefix cand = MaskPrefix(CodeAt(img, r.rva, candLimit), r.rva, fp.bytes.size());
         const std::vector<std::string> observed = NamesOfTargets(cand.callTargets, knownNew, fp.name);
         std::vector<std::string> expected;
         for (const std::string& callee : fp.calls) {

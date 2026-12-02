@@ -91,11 +91,6 @@ namespace PatternRecorderLogic {
         std::uint32_t size = 0;
     };
 
-    struct PeLayout {
-        FileRange text;     // the ".text" section
-        FileRange pdata;    // the exception directory (.pdata): RUNTIME_FUNCTION entries
-    };
-
     // Headers larger than this are not looked at: real DLLs keep the section table in
     // the first KB or two.
     inline constexpr std::size_t kHeaderWindow = 8192;
@@ -160,6 +155,35 @@ namespace PatternRecorderLogic {
         }
     } // namespace detail
 
+    struct PeLayout {
+        FileRange text;     // the ".text" section
+        FileRange pdata;    // the exception directory (.pdata): RUNTIME_FUNCTION entries
+        std::vector<detail::Section> sections;  // for RVA -> file lookups (unwind info)
+    };
+
+    // UNWIND_INFO at `unwindRva` (v1.7.0): when it carries UNW_FLAG_CHAININFO, the begin RVA
+    // of the RUNTIME_FUNCTION it chains to; nullopt for a primary entry, an unknown unwind
+    // version, or anything outside the file. Feeds PatternMigrateLogic::ParsePdata.
+    [[nodiscard]] inline std::optional<std::uint32_t> ChainedPrimary(std::span<const std::uint8_t> file,
+                                                                     const PeLayout& layout, std::uint32_t unwindRva)
+    {
+        constexpr std::uint8_t kChainInfo = 0x4;
+        const auto head = detail::MapRange(layout.sections, unwindRva, 4, file.size(), 4);
+        if (!head) return std::nullopt;
+        const std::uint8_t b0 = file[static_cast<std::size_t>(head->fileOffset)];
+        const unsigned version = b0 & 7u;
+        if ((version != 1 && version != 2) || ((b0 >> 3) & kChainInfo) == 0) return std::nullopt;
+        const std::uint32_t codes = file[static_cast<std::size_t>(head->fileOffset) + 2];
+        const std::uint64_t at = static_cast<std::uint64_t>(unwindRva) + 4 + 2ull * ((codes + 1) & ~1u);
+        if (at > 0xFFFFFFFFull) return std::nullopt;
+        const auto chained = detail::MapRange(layout.sections, static_cast<std::uint32_t>(at), 12, file.size(), 12);
+        if (!chained) return std::nullopt;
+        detail::Reader r{ file };
+        const std::uint32_t begin = r.U32(static_cast<std::size_t>(chained->fileOffset));
+        if (r.bad || begin == 0) return std::nullopt;
+        return begin;
+    }
+
     // Reads the PE32+ x64 headers in `hdr` (the first bytes of the file) and returns where
     // .text and the exception directory live in the file. Anything unexpected -- not a
     // PE32+ x64 image, truncated or forged fields, ranges outside the file, sizes above
@@ -214,10 +238,31 @@ namespace PatternRecorderLogic {
 
         const auto pdataRange = detail::MapRange(secs, excRva, excSize, fileSize, kMaxPdataBytes);
         if (!pdataRange) return std::nullopt;
-        return PeLayout{ textRange, *pdataRange };
+        return PeLayout{ textRange, *pdataRange, std::move(secs) };
     }
 
     // ── recording ────────────────────────────────────────────────────────────────
+
+    // The view points into `file`, which must outlive it. PE32+ x64, .text and the
+    // exception directory inside the file, sizes capped; chained unwind entries are
+    // folded into their function (ChainedPrimary). Shared by the recorder, the CLI and
+    // the runtime migration so all three see the same functions.
+    [[nodiscard]] inline std::optional<PatternMigrateLogic::ImageView> MakeImageView(
+        std::span<const std::uint8_t> file, std::string& error)
+    {
+        if (file.empty() || file.size() > kMaxFileBytes) { error = "the DLL size is outside the supported range"; return std::nullopt; }
+        const std::optional<PeLayout> layout = ParsePeLayout(file.first(std::min(file.size(), kHeaderWindow)), file.size());
+        if (!layout) { error = "not a PE32+ x64 image with a usable .text and exception directory"; return std::nullopt; }
+
+        // ParsePeLayout checked both ranges against the file size.
+        PatternMigrateLogic::ImageView img;
+        img.textRva = layout->text.rva;
+        img.text = file.subspan(static_cast<std::size_t>(layout->text.fileOffset), layout->text.size);
+        img.pdata = PatternMigrateLogic::ParsePdata(
+            file.subspan(static_cast<std::size_t>(layout->pdata.fileOffset), layout->pdata.size),
+            [&](std::uint32_t unwindRva) { return ChainedPrimary(file, *layout, unwindRva); });
+        return img;
+    }
 
     struct RecordedSet {
         std::vector<PatternMigrateLogic::FunctionFingerprint> fps;   // sorted by name
@@ -252,6 +297,26 @@ namespace PatternRecorderLogic {
     // ── fingerprint file ─────────────────────────────────────────────────────────
 
     inline constexpr int kFileVersion = 1;
+
+    // v1.7.0: the engine that wrote the file. Engine 2 follows chained unwind entries and
+    // grows ambiguous prefixes (BBuildAndAsyncSendFrame and CUtlMemoryGrow migrate only
+    // from such a file). A file without this line came from an older engine and is recorded
+    // again for the same build, once. The format is unchanged: older readers skip the key.
+    inline constexpr std::string_view kEngineLine = "engine = 2";
+
+    // `head`: the first bytes of an existing fingerprint file (the line is in the header).
+    [[nodiscard]] inline bool IsCurrentEngine(std::string_view head) noexcept
+    {
+        for (std::size_t pos = 0; pos < head.size();) {
+            const std::size_t nl = head.find('\n', pos);
+            std::string_view line = head.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (line == kEngineLine) return true;
+            if (nl == std::string_view::npos) break;
+            pos = nl + 1;
+        }
+        return false;
+    }
 
     // A TOML basic string: quotes, backslashes and control characters escaped.
     [[nodiscard]] inline std::string TomlQuote(std::string_view s)
@@ -311,6 +376,7 @@ namespace PatternRecorderLogic {
         out += "component = " + TomlQuote(component) + "\n";
         out += "sha256 = " + TomlQuote(sha256) + "\n";
         out += "prefix_len = " + std::to_string(PatternMigrateLogic::kPrefixLen) + "\n";
+        out += std::string(kEngineLine) + "\n";
         if (!set.skipped.empty()) {
             out += "skipped = [";
             for (std::size_t i = 0; i < set.skipped.size(); ++i)

@@ -230,7 +230,8 @@ namespace PatternMigrateCliLogic {
     // cap also bounds the run time on a hostile file.
     inline constexpr std::size_t kMaxFunctions = 512;
     inline constexpr std::size_t kMaxListItems = 256;  // calls / skipped, per list
-    inline constexpr std::size_t kMaxSigBytes = 128;   // kPrefixLen plus the longest instruction
+    // kMaxPrefixLen plus the longest instruction (v1.7.0; v1.6.0 refused a file with a sig over 128).
+    inline constexpr std::size_t kMaxSigBytes = PatternMigrateLogic::kMaxPrefixLen + 15;
 
     struct FingerprintFile {
         std::string component;
@@ -458,23 +459,8 @@ namespace PatternMigrateCliLogic {
 
     // ── the DLL ──────────────────────────────────────────────────────────────────
 
-    // The view points into `file`, which must outlive it. Same rules as the recorder:
-    // PE32+ x64, .text and the exception directory inside the file, sizes capped.
-    [[nodiscard]] inline std::optional<PatternMigrateLogic::ImageView> MakeImageView(
-        std::span<const std::uint8_t> file, std::string& error)
-    {
-        using namespace PatternRecorderLogic;
-        if (file.empty() || file.size() > kMaxFileBytes) { error = "the DLL size is outside the supported range"; return std::nullopt; }
-        const std::optional<PeLayout> layout = ParsePeLayout(file.first(std::min(file.size(), kHeaderWindow)), file.size());
-        if (!layout) { error = "not a PE32+ x64 image with a usable .text and exception directory"; return std::nullopt; }
-
-        PatternMigrateLogic::ImageView img;
-        img.textRva = layout->text.rva;
-        img.text = file.subspan(static_cast<std::size_t>(layout->text.fileOffset), layout->text.size);
-        img.pdata = PatternMigrateLogic::ParsePdata(
-            file.subspan(static_cast<std::size_t>(layout->pdata.fileOffset), layout->pdata.size));
-        return img;
-    }
+    // Same view as the recorder's (one implementation, PatternRecorderLogic).
+    using PatternRecorderLogic::MakeImageView;
 
     // ── run, candidate TOML, report ──────────────────────────────────────────────
 

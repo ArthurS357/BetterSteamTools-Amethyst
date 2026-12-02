@@ -116,6 +116,37 @@ namespace LuaConfig{
         lua_remove(L, -2);
     }
 
+    // True when the first token of `chunk` (after blanks and comments) is the keyword
+    // `local`. Only called on a chunk that compiled, so comments are well formed; an
+    // unterminated long comment just reads as "no".
+    static bool StartsWithLocal(std::string_view chunk) {
+        std::size_t i = 0;
+        while (i < chunk.size()) {
+            if (std::isspace(static_cast<unsigned char>(chunk[i]))) { ++i; continue; }
+            if (chunk.compare(i, 2, "--") != 0) break;
+            i += 2;
+            // Long comment: --[==[ ... ]==]
+            if (i < chunk.size() && chunk[i] == '[') {
+                std::size_t j = i + 1;
+                while (j < chunk.size() && chunk[j] == '=') ++j;
+                if (j < chunk.size() && chunk[j] == '[') {
+                    const std::string close = "]" + std::string(j - i - 1, '=') + "]";
+                    const std::size_t end = chunk.find(close, j + 1);
+                    if (end == std::string_view::npos) return false;
+                    i = end + close.size();
+                    continue;
+                }
+            }
+            const std::size_t nl = chunk.find('\n', i);
+            if (nl == std::string_view::npos) return false;
+            i = nl + 1;
+        }
+        if (chunk.compare(i, 5, "local") != 0) return false;
+        const std::size_t after = i + 5;
+        return after >= chunk.size() ||
+               !(std::isalnum(static_cast<unsigned char>(chunk[after])) || chunk[after] == '_');
+    }
+
     // Non-null while this thread runs a file in ParseFile. thread_local, not a
     // global: a manifest callback on another thread may call addappid during that
     // parse, and must not have its mutation attributed to the file being parsed.
@@ -1023,18 +1054,23 @@ namespace LuaConfig{
             t_stagedOps = &stagedOps;
             std::string chunk, line;
             int lineNo = 0;
-            while (std::getline(file, line)) {
-                ++lineNo;
-                if (!chunk.empty()) chunk += '\n';
-                chunk += line;
-
-                lua_settop(L, 0);
-                int rc = luaL_loadstring(L, chunk.c_str());
+            // Each complete statement runs as its own chunk, so one failing call does not
+            // stop the rest of the file. A top-level `local` only lives as long as its
+            // chunk, though: from the first chunk that starts with one, the rest of the
+            // file is held and run as a single chunk at the end (v1.7.0), with plain Lua
+            // semantics. Files without a top-level local behave exactly as before.
+            // An error in the held chunk would stop every statement after it, so it makes
+            // the file count as incomplete: a reload keeps the previous version rather
+            // than dropping the rest of the file (a first load applies what ran).
+            int holdFrom = 0;           // line where the held chunk starts; 0 = not holding
+            bool heldFailed = false;
+            const auto runChunk = [&](int rc) {
                 if (rc == LUA_OK) {
                     if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
                         [[maybe_unused]] const char* err = lua_tostring(L, -1);
-                        LOG_WARN("{}:{}: {}", OSTPlatform::Encoding::PathToUtf8(path.filename()), lineNo,
-                                 err ? err : "unknown");
+                        LOG_WARN("{}:{}: {}", OSTPlatform::Encoding::PathToUtf8(path.filename()),
+                                 holdFrom ? holdFrom : lineNo, err ? err : "unknown");
+                        heldFailed = holdFrom != 0;
                     }
                     chunk.clear();
                 } else if (rc == LUA_ERRSYNTAX) {
@@ -1044,15 +1080,43 @@ namespace LuaConfig{
                     LOG_WARN("{}:{}: {}", OSTPlatform::Encoding::PathToUtf8(path.filename()), lineNo, err ? err : "unknown");
                     lua_pop(L, 1);
                     chunk.clear();
+                    heldFailed = holdFrom != 0;
                 }
+            };
+            while (std::getline(file, line)) {
+                ++lineNo;
+                if (!chunk.empty()) chunk += '\n';
+                chunk += line;
+                if (holdFrom) continue;
+
+                lua_settop(L, 0);
+                const int rc = luaL_loadstring(L, chunk.c_str());
+                if (rc == LUA_OK && StartsWithLocal(chunk)) {
+                    lua_settop(L, 0);
+                    // The chunk may span several lines; Lua numbers the held chunk's
+                    // lines from its first one.
+                    holdFrom = lineNo - static_cast<int>(std::count(chunk.begin(), chunk.end(), '\n'));
+                    continue;
+                }
+                runChunk(rc);
+            }
+            if (holdFrom) {
+                lua_settop(L, 0);
+                const int rc = luaL_loadstring(L, chunk.c_str());
+                if (rc == LUA_ERRSYNTAX) {
+                    [[maybe_unused]] const char* err = lua_tostring(L, -1);
+                    LOG_WARN("{}:{}: {}", OSTPlatform::Encoding::PathToUtf8(path.filename()), holdFrom,
+                             err ? err : "unknown");
+                }
+                runChunk(rc);   // a syntax error leaves `chunk` set: the file counts as incomplete
             }
             t_stagedOps = nullptr;
             lua_settop(L, 0);
 
             // Zero lines counts: truncating is the first step of a non-atomic save.
-            incomplete = lineNo == 0 || !chunk.empty() || file.bad();
+            incomplete = lineNo == 0 || !chunk.empty() || heldFailed || file.bad();
             if (incomplete) {
-                LOG_WARN("{}: empty, or ends mid-statement", OSTPlatform::Encoding::PathToUtf8(path.filename()));
+                LOG_WARN("{}: empty, ends mid-statement, or failed after a top-level local", OSTPlatform::Encoding::PathToUtf8(path.filename()));
             }
 
             // Check for manifest code functions after parsing. Each flag is stored

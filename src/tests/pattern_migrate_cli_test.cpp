@@ -251,12 +251,17 @@ namespace {
     }
 
     TEST(PatternMigrateCliFingerprint, SigTooLongIsRefused) {
-        std::string sig;
-        for (int i = 0; i < 200; ++i) sig += "90 ";
-        sig.pop_back();
+        // v1.7.0: the cap follows the longest prefix the recorder can grow to.
+        const auto withSig = [](std::size_t n) {
+            std::string sig;
+            for (std::size_t i = 0; i < n; ++i) sig += "90 ";
+            sig.pop_back();
+            return OldFingerprintText().substr(0, OldFingerprintText().find("\n[[function]]")) +
+                   "\n[[function]]\nname = \"A\"\nrva = \"0x10\"\nsig = \"" + sig + "\"\n";
+        };
         std::string err;
-        EXPECT_FALSE(ParseFingerprintFile(OldFingerprintText().substr(0, OldFingerprintText().find("\n[[function]]")) +
-                                          "\n[[function]]\nname = \"A\"\nrva = \"0x10\"\nsig = \"" + sig + "\"\n", err));
+        EXPECT_TRUE(ParseFingerprintFile(withSig(kMaxSigBytes), err)) << err;
+        EXPECT_FALSE(ParseFingerprintFile(withSig(kMaxSigBytes + 1), err));
         EXPECT_NE(err.find("bad sig"), std::string::npos) << err;
     }
 
