@@ -1,5 +1,22 @@
 # Changelog
 
+## [v1.8.0] - Unreleased
+
+Part 1 of the upstream v1.1.0/v1.1.1 port (triage: P1, P2; security fixes R5, R6; scan R3). The `dwmapi` proxy rewrite (P3) waits for the R3 result on a beta client.
+
+### Fixed
+- **Depot guard also rejects all-zero-gid lists** (from upstream `7b4bd63`). `BuildDepotDependency` already failed an empty depot list for a lua app; a list whose rows all carry `ManifestGid == 0` (rows landed before their manifest ids) instant-completed the same way. `ManifestHookLogic::CountUsableDepots` counts rows with a real gid or a lua pin (`setManifestid`, filled in by the override pass right after the guard); a list with at least one goes through, so a single depot without a manifest on the branch, or an all-zero list whose depots are pinned, never blocks an app.
+- **Automatic re-eval after a rejected depot list** (from upstream `7b4bd63`). The guard queues the app and the SteamUI `RunFrame` hook fires `MarkAppChange(AppInfoOrConfig)` so Steam rebuilds the config once appinfo settles, instead of waiting for a manual retry. One burst per 3 s, at most 8 per app. Unlike upstream, the per-app counter resets when a usable list lands or after 10 minutes without a re-eval (R5). Rules in `Hook/ReevalLogic.h`.
+
+### Security
+- **Loader proxies load `AmethystTool.dll` by absolute path** (R6). `dwmapi.dll` and `xinput1_4.dll` called `LoadLibraryA("AmethystTool.dll")`, which falls back to the current directory and `PATH` when the file is missing next to `steam.exe`. They now build `<proxy dir>\AmethystTool.dll` with the wide API (`ProxyCommon::LoadSiblingDll`) and fail closed if the path cannot be built.
+
+### Tools
+- `tools/r3-dwmapi-imports.ps1`: lists every `dwmapi.dll` function (static and delay-load) imported by the Steam root PEs, optionally by every module of a running `steam.exe` (`-ProcessId`), and checks the set against the 9 exports of upstream's rewritten proxy.
+
+### Tests
+- `manifest_hook_logic_test.cpp` (+4, one for pinned all-zero lists), `reeval_logic_test.cpp` (6: throttle, cap, both resets), `sibling_path_test.cpp` (4).
+
 ## [v1.7.0] - Unreleased
 
 The four `steamclient` functions the v1.6.0 auto-migration could not move, and top-level `local` in `.lua` files. Measured offline on the real `steamclient64.dll` (sha256 `669fa08e…`): a fingerprint recorded by this version migrates **20 of 20** functions against the same build (v1.6.0: 16 of 20), every RVA identical to the published pattern file. Live on Steam (2026-12-02, Debug build, same build, mirrors blocked): the first start re-recorded the v1.6.0 fingerprint (`engine = 2`, 21 functions: `GetOrAddAppData` had never been recorded); with the cached pattern file removed, the second start logged `steamclient auto-migrated 21 of 21 function(s) in 6264 ms`, all 21 RVAs identical to the published file, and no warning the published file did not also produce. Not run on a real Steam update (an old fingerprint against a newer DLL).

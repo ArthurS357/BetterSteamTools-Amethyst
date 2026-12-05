@@ -28,10 +28,32 @@ namespace ManifestHookLogic {
     // Accepted residual risk (decision D2): "lua declares the app" is
     // DepotKeySet membership, which any addappid(id) satisfies, so a
     // lua-declared DLC that genuinely has no depots of its own is failed too.
+    //
+    // usableDepotCount is CountUsableDepots(), not the raw row count (upstream
+    // 7b4bd63): rows can land before their manifest ids do, and a set whose
+    // rows all carry ManifestGid == 0 instant-completes exactly like an empty
+    // one. A set with at least one real gid goes through -- a single depot
+    // without a manifest on this branch is normal and must not block the app.
     [[nodiscard]] constexpr bool ShouldRejectEmptyDepotList(
-        uint32_t appId, bool hasOwnList, uint32_t ownDepotCount, bool luaDeclaresApp) noexcept
+        uint32_t appId, bool hasOwnList, uint32_t usableDepotCount, bool luaDeclaresApp) noexcept
     {
-        return appId != 0 && (!hasOwnList || ownDepotCount == 0) && luaDeclaresApp;
+        return appId != 0 && (!hasOwnList || usableDepotCount == 0) && luaDeclaresApp;
+    }
+
+    // Rows of a depot list that will name a manifest once the hook is done:
+    // Steam gave a gid (ManifestGid != 0), or a lua pins the depot
+    // (isPinned(DepotId)) and the override pass right after the guard fills the
+    // gid in. Counting pins keeps an all-zero list whose depots are all pinned
+    // (hidden/beta manifests) installable, as it was before the zero-gid guard.
+    // Templated on the row type so tests can pass a plain struct.
+    template <typename Row, typename IsPinned>
+    [[nodiscard]] constexpr uint32_t CountUsableDepots(const Row* rows, uint32_t count,
+                                                       IsPinned&& isPinned)
+    {
+        uint32_t usable = 0;
+        for (uint32_t i = 0; rows && i < count; ++i)
+            if (rows[i].ManifestGid != 0 || isPinned(rows[i].DepotId)) ++usable;
+        return usable;
     }
 
     // YldLoadDepotManifest pre-seed gate (ported from upstream dec29b7). True

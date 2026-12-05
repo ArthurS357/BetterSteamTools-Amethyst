@@ -4,6 +4,8 @@
 #include <cwchar>
 #include <string>
 
+#include "../ProxyCommon/SiblingPath.h"
+
 // ─── 1. Real XInput Function Pointers ───────────────────────────
 static HMODULE g_hRealXInput = nullptr;
 
@@ -121,7 +123,9 @@ extern "C" {
 }
 
 // ─── 4. AmethystTool Injection ───────────────────────────────────
-BOOL AmethystToolLoad() {
+// AmethystTool.dll is loaded from this proxy's own directory by absolute
+// path, never by bare name (R6: no CWD/PATH fallback).
+BOOL AmethystToolLoad(HMODULE self) {
     // GetModuleFileNameW: see dllmain.cpp's IsSteamHost for why the ANSI
     // variant is avoided even though only the pure-ASCII "steam.exe" suffix
     // is compared here.
@@ -131,7 +135,7 @@ BOOL AmethystToolLoad() {
         exeName = exeName ? exeName + 1 : exePath;
         if (_wcsicmp(exeName, L"steam.exe") != 0) return TRUE;
     }
-    return LoadLibraryA("AmethystTool.dll") != NULL;
+    return ProxyCommon::LoadSiblingDll(self, L"AmethystTool.dll") != NULL;
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReason, PVOID pvReserved) {
@@ -139,7 +143,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReason, PVOID pvReserved) {
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls(hModule);
         LoadRealXInput();
-        if (!AmethystToolLoad()) return FALSE;
+        if (!AmethystToolLoad(hModule)) return FALSE;
         break;
     }
     return TRUE;

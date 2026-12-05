@@ -2,6 +2,7 @@
 #include "HookMacros.h"
 #include "Hook/ManifestHookLogic.h"
 #include "Hook/Hooks_Package.h"
+#include "Hook/Hooks_SteamUI.h"
 #include "dllmain.h"
 #include "Utils/Config/Config.h"
 #include "Utils/SteamMetadata/ManifestCache.h"
@@ -77,17 +78,29 @@ namespace {
 
         if (!result) return result;
 
-        // An empty depot list for a lua app is appinfo caught mid-PICS-refresh;
-        // storing it makes the install "complete" with nothing downloaded. Fail
-        // the call so Steam keeps its existing config (see
-        // ManifestHookLogic::ShouldRejectEmptyDepotList).
+        // A depot list with no usable row (empty, or every ManifestGid 0) for a
+        // lua app is appinfo caught mid-PICS-refresh; storing it makes the
+        // install "complete" with nothing downloaded. Fail the call so Steam
+        // keeps its existing config, and queue a re-eval so Steam rebuilds it
+        // once appinfo settles (see ManifestHookLogic::ShouldRejectEmptyDepotList).
+        const auto overrides = LuaConfig::GetManifestOverrides();  // snapshot copy
+        const bool luaDeclaresApp = LuaConfig::HasDepot(AppId, false);
+        const auto isPinned = [&overrides](uint32 depotId) {
+            const auto it = overrides.find(depotId);
+            return it != overrides.end() && it->second.gid != 0;
+        };
+        const uint32 usableDepots = pDepotInfo
+            ? ManifestHookLogic::CountUsableDepots(pDepotInfo->m_Memory.m_pMemory,
+                                                   pDepotInfo->m_Size, isPinned)
+            : 0;
         if (ManifestHookLogic::ShouldRejectEmptyDepotList(
-                AppId, pDepotInfo != nullptr, pDepotInfo ? pDepotInfo->m_Size : 0,
-                LuaConfig::HasDepot(AppId, false)))
+                AppId, pDepotInfo != nullptr, usableDepots, luaDeclaresApp))
         {
-            LOG_MANIFEST_WARN("BuildDepotDependency: app {} returned 0 depots "
-                "(appinfo mid-refresh) - failing the call so Steam keeps its "
-                "existing depot config instead of storing an empty one", AppId);
+            LOG_MANIFEST_WARN("BuildDepotDependency: app {} has 0 usable depots "
+                "({} row(s), appinfo mid-refresh) - failing the call so Steam keeps "
+                "its existing depot config, and queueing a re-eval",
+                AppId, pDepotInfo ? pDepotInfo->m_Size : 0);
+            Hooks_SteamUI::QueueReeval(AppId);
 #ifdef OPENSTEAMTOOL_LOGGING_ENABLED
             // Diagnostics (log.level = "trace"): ownership state of the app and of
             // the Lua ids just above it at the moment of the rejection. Lua gives
@@ -126,12 +139,14 @@ namespace {
 #endif
             return false;
         }
+        // A usable config landed: a later transient for this app starts with a
+        // fresh re-eval budget (R5).
+        if (luaDeclaresApp && AppId != 0)
+            Hooks_SteamUI::ReevalSucceeded(AppId);
 
         // Before the override pass, so what is cached is Steam's GID.
         RecordDepots(pDepotInfo);
         RecordDepots(pSharedDepotInfo);
-
-        const auto overrides = LuaConfig::GetManifestOverrides();  // snapshot copy
 
         // Apply manifest overrides in place (only depots a lua explicitly
         // pins). The patched gid is what Steam goes on to request, so
