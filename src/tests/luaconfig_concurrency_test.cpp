@@ -542,3 +542,15 @@ TEST_F(LuaConfigConcurrency, ALocalAfterACommentOnItsLineIsSeen) {
     EXPECT_TRUE(LuaConfig::HasDepot(4502, false));
     LuaConfig::UnloadFile(tricky);
 }
+
+// v1.8.0: a .lua file is untrusted input running inside steam.exe. It must not be
+// able to load a DLL, start a process or touch files.
+TEST_F(LuaConfigConcurrency, ScriptsCannotReachDllsProcessesOrFiles) {
+    const std::string file = WriteLua("sandbox.lua",
+        "if not (package or require or os or io or debug or load or loadfile or dofile) then addappid(8001) end\n"
+        "if string and table and math and utf8 and coroutine and pcall then addappid(8002) end\n");
+    LuaConfig::ParseFile(file);
+    EXPECT_TRUE(LuaConfig::HasDepot(8001, false)) << "a dangerous library or loader is reachable";
+    EXPECT_TRUE(LuaConfig::HasDepot(8002, false)) << "a safe library went missing";
+    LuaConfig::UnloadFile(file);
+}

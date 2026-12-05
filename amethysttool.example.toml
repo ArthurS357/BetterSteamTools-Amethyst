@@ -191,6 +191,9 @@ enabled = false
 [lua]
 # paths = []
 
+# NOT IN DEFAULT BUILDS (v1.8.0): [[inject]] and [cloud] are ignored unless the DLL
+# was built with -DOST_ENABLE_INJECT=ON / -DOST_ENABLE_CLOUD_REDIRECT=ON.
+#
 # Optional library injection into game processes. Each [[inject]] entry is loaded
 # when every condition it sets matches the launch.
 # Example:

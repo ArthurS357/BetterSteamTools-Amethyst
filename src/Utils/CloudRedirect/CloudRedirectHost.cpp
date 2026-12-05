@@ -50,6 +50,7 @@ namespace {
     CR_GetAchievements_t    g_getAchievements    = nullptr;
     CR_InstallVtableHooks_t g_installVtableHooks = nullptr;
 
+#ifdef OST_ENABLE_CLOUD_REDIRECT
     // Routes CloudRedirect's notifications into AmethystTool's log instead of
     // popping a MessageBox from inside Steam.
     void CloudNotify(int level, const char* title, const char* message) {
@@ -87,9 +88,19 @@ namespace {
         }
         return true;
     }
+#endif // OST_ENABLE_CLOUD_REDIRECT
 
 } // namespace
 
+// cloud_redirect.dll is loaded only in builds made with -DOST_ENABLE_CLOUD_REDIRECT=ON.
+// Without it g_active never becomes true, so every other entry point is a no-op.
+#ifndef OST_ENABLE_CLOUD_REDIRECT
+void Initialize(const char*) {
+    if (Config::GetCloudSettings().enabled) {
+        LOG_WARN("CloudRedirect: [cloud] ignored, not compiled into this build");
+    }
+}
+#else
 void Initialize(const char* steamInstallPath) {
     const Config::CloudSettings cloud = Config::GetCloudSettings();
     if (!cloud.enabled) {
@@ -174,6 +185,8 @@ void Initialize(const char* steamInstallPath) {
             LOG_WARN("CloudRedirect: vtable hook install failed, using packet-layer path");
     }
 }
+
+#endif // OST_ENABLE_CLOUD_REDIRECT
 
 void SyncAppSet() {
     if (!g_active.load(std::memory_order_acquire) || !g_setApps) return;

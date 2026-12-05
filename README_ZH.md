@@ -61,6 +61,7 @@ AmethystTool 是 OpenSteamTools 的一个注重隐私的分支。与上游的行
 - 在任何监视目录中添加、修改、删除或覆盖 `.lua` 文件会自动触发重载。无需重启，无需切换离线/在线模式
 
 ### 注入
+> **默认构建不包含（v1.8.0）。** 需使用 `-DOST_ENABLE_INJECT=ON` 重新构建。CloudRedirect（`[cloud]`）需要 `-DOST_ENABLE_CLOUD_REDIRECT=ON`。此外，`.lua` 在沙箱中运行（无 `os`、`io`、`package`、`debug`、`load`、`dofile`、`loadfile`）。
 - 通过 `amethysttool.toml` 中的一个或多个 `[[inject]]` 条目添加可选的游戏进程 DLL 注入
 - 每个条目设置 `path`（裸文件名相对于 `steam.exe` 解析，绝对路径按原样使用）和可选条件——`when_cmdline`（启动命令中必须包含的子字符串）、`when_appids`（限定特定 appid）和 `all_games`（`true` = 所有游戏，`false` = 仅 Lua 添加的游戏）。当某个 DLL 设置的*所有*条件都匹配时才注入；多个条目可以指向同一游戏，每个 DLL 最多注入一次
 
@@ -173,6 +174,7 @@ enable_api = false
 [lua]
 paths = []
 
+# 需使用 -DOST_ENABLE_INJECT=ON 构建，否则忽略。
 # 可选的游戏进程 DLL 注入。当某个 [[inject]] 条目设置的所有条件都匹配时加载该 DLL。
 # [[inject]]
 # path = "AmethystToolHook.dll"       # 裸文件名相对于 steam.exe 解析；绝对路径按原样使用

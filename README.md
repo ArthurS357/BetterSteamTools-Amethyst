@@ -42,6 +42,7 @@
 AmethystTool is a privacy-hardened fork of OpenSteamTools. Behavioural differences from upstream:
 
 - **Self-update is disabled and compiled out.** Upstream downloaded a replacement DLL on startup and overwrote itself in place, verifying integrity only against a hash served by the same channel — so whoever controlled a mirror controlled the code that ran on your machine (a remote-code-execution vector), and the fork stayed tethered to upstream infrastructure. The Amethyst build removes this path entirely; the `[update] enabled` key is still parsed for config compatibility but has no effect. (Rebuild with `OST_ENABLE_AUTOUPDATE` defined to restore the old behaviour.)
+- **No foreign code by default.** `[[inject]]` and `[cloud]` are compiled out, and `.lua` files run sandboxed (no `os`, `io`, `package`, `debug`, `load`, `dofile`, `loadfile`).
 - **Telemetry is off by default.** The stats API (`https://stats.opensteamtool.com/{appid}`, which reveals which apps you launch) is opt-in: `[stats] enable_api = false` unless you turn it on.
 - **Resilient local cache.** [Pattern lookup](#steam-version-compatibility) reads a local cache under `<Steam>\amethysttool\` first and only consults the steam-monitor trackers on a cache miss (typically after a Steam update) — or, throttled to once a day, when a cached file leaves required hooks unresolved ([self-healing cache](#steam-version-compatibility)).
 - **Renamed surface.** The DLL is `AmethystTool.dll` and the config file is `amethysttool.toml`. Settings from a pre-rename `opensteamtool.toml` are migrated automatically on first launch — see [Config migration](#config-migration).
@@ -62,6 +63,7 @@ AmethystTool is a privacy-hardened fork of OpenSteamTools. Behavioural differenc
 - Adding, modifying, deleting, or overwriting `.lua` files in any watched directory automatically triggers a reload. No restart, no offline/online toggle needed.
 
 ### Injection
+> **Not in default builds (v1.8.0).** Rebuild with `-DOST_ENABLE_INJECT=ON`. CloudRedirect (`[cloud]`) likewise needs `-DOST_ENABLE_CLOUD_REDIRECT=ON`.
 - Add optional game-process DLL injection through one or more `[[inject]]` entries in `amethysttool.toml`.
 - Each entry sets a `path` (a bare name resolves next to `steam.exe`; an absolute path is used as-is) and optional conditions — `when_cmdline` (substring required in the launch command), `when_appids` (restrict to specific appids), and `all_games` (`true` = every game, `false` = only Lua-added games). A DLL injects when *every* condition it sets matches; multiple entries may target the same game and each DLL injects at most once.
 
@@ -222,6 +224,7 @@ enable_api = false
 [lua]
 paths = []
 
+# Needs a build with -DOST_ENABLE_INJECT=ON; ignored otherwise.
 # Optional DLL injection into game processes. Each [[inject]] entry is loaded
 # when every condition it sets matches the launch.
 # [[inject]]
