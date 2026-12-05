@@ -4,6 +4,7 @@
 #include "dllmain.h"
 #include "steam_messages.pb.h"
 #include "Utils/HookSupport/VehCommon.h"
+#include "Hook/ReevalLogic.h"
 #include <mutex>
 #include <unordered_set>
 #include <vector>
@@ -34,6 +35,11 @@ namespace
     std::mutex g_removalMutex;
     std::vector<AppId_t> g_pendingRemovals;
     std::unordered_set<AppId_t> g_removedAppIds;
+
+    // Depot-config re-eval: queued by the BuildDepotDependency guard (any
+    // thread), drained here on the UI thread. Rules in ReevalLogic.h.
+    std::mutex          g_reevalMutex;
+    ReevalLogic::Queue  g_reeval;
 
     // A full rebuild never lists removed_appid for apps still in the map
     // so re-assert our set after the snapshot is built.
@@ -84,6 +90,17 @@ namespace
                 
                 oMarkAppChange(g_pAppChangeSource, appId, EAppChangeFlags::AppInfoOrConfig);
             }
+
+            std::vector<uint32_t> reeval;
+            {
+                std::lock_guard<std::mutex> lock(g_reevalMutex);
+                reeval = g_reeval.Drain(ReevalLogic::Clock::now());
+            }
+            for (AppId_t appId : reeval)
+            {
+                oMarkAppChange(g_pAppChangeSource, appId, EAppChangeFlags::AppInfoOrConfig);
+                LOG_STEAMUI_DEBUG("RunFrame: re-eval MarkAppChange app {}", appId);
+            }
         }
         return oCSteamUIAppControllerRunFrame(pController);
     }
@@ -125,5 +142,17 @@ namespace Hooks_SteamUI
         std::lock_guard<std::mutex> lock(g_removalMutex);
         std::erase(g_pendingRemovals, appId);
         g_removedAppIds.erase(appId);
+    }
+
+    void QueueReeval(AppId_t appId)
+    {
+        std::lock_guard<std::mutex> lock(g_reevalMutex);
+        g_reeval.Push(appId);
+    }
+
+    void ReevalSucceeded(AppId_t appId)
+    {
+        std::lock_guard<std::mutex> lock(g_reevalMutex);
+        g_reeval.OnSucceeded(appId);
     }
 }

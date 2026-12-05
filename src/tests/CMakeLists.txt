@@ -157,6 +157,8 @@ add_executable(AmethystToolTests
     manifest_donor_logic_test.cpp
     net_packet_logic_test.cpp
     manifest_hook_logic_test.cpp
+    reeval_logic_test.cpp
+    sibling_path_test.cpp
     remote_toml_logic_test.cpp
     pattern_loader_logic_test.cpp
     local_achievements_logic_test.cpp

@@ -4,6 +4,8 @@
 #include <cstring>
 #include <cwchar>
 
+#include "../ProxyCommon/SiblingPath.h"
+
 
 #pragma comment(linker, "/EXPORT:DllCanUnloadNow=DWMAPI.DllCanUnloadNow,@111")
 #pragma comment(linker, "/EXPORT:DllGetClassObject=DWMAPI.DllGetClassObject,@115")
@@ -110,10 +112,11 @@
 #pragma comment(linker, "/EXPORT:#187=DWMAPI.#187,@187,NONAME")
 
 // Only inject when the host process is steam.exe (case-insensitive).
-// LoadLibraryA itself guarantees that AmethystTool.dll's DllMain
+// LoadLibrary itself guarantees that AmethystTool.dll's DllMain
 // runs at most once per process, so multiple hijack DLLs can safely
-// call this without additional synchronisation.
-BOOL AmethystToolLoad()
+// call this without additional synchronisation. AmethystTool.dll is
+// loaded from this proxy's own directory by absolute path (R6).
+BOOL AmethystToolLoad(HMODULE self)
 {
     // GetModuleFileNameW: see dllmain.cpp's IsSteamHost for why the ANSI
     // variant is avoided even though only the pure-ASCII "steam.exe" suffix
@@ -126,7 +129,7 @@ BOOL AmethystToolLoad()
         if (_wcsicmp(exeName, L"steam.exe") != 0)
             return TRUE;   // not Steam — let the proxy load, but don't inject
     }
-    return LoadLibraryA("AmethystTool.dll") != NULL;
+    return ProxyCommon::LoadSiblingDll(self, L"AmethystTool.dll") != NULL;
 }
 
 
@@ -137,7 +140,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReason, PVOID pvReserved)
     case DLL_PROCESS_ATTACH:
         {
             DisableThreadLibraryCalls(hModule);
-            if ( !AmethystToolLoad() )
+            if ( !AmethystToolLoad(hModule) )
                 return FALSE;
             break;
         }

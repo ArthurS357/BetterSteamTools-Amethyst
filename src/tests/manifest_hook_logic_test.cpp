@@ -8,6 +8,7 @@
 
 #include <cstdint>
 
+using ManifestHookLogic::CountUsableDepots;
 using ManifestHookLogic::ShouldPreseedOnManifestLoad;
 using ManifestHookLogic::ShouldRejectEmptyDepotList;
 
@@ -33,6 +34,48 @@ namespace {
     TEST(ManifestHookLogicTest, NeverRejectsAppIdZero) {
         EXPECT_FALSE(ShouldRejectEmptyDepotList(0, true, 0, /*lua=*/true));
     }
+
+    // ── Zero-gid rows (upstream 7b4bd63) ────────────────────────────
+
+    struct Row { uint32_t DepotId; uint64_t ManifestGid; };
+
+    constexpr auto kNoPins = [](uint32_t) { return false; };
+
+    TEST(ManifestHookLogicTest, CountsOnlyRowsWithAManifest) {
+        const Row rows[] = { {1, 0}, {2, 0x11}, {3, 0}, {4, 0x22} };
+        EXPECT_EQ(CountUsableDepots(rows, 4, kNoPins), 2u);
+        EXPECT_EQ(CountUsableDepots(rows, 1, kNoPins), 0u);
+        EXPECT_EQ(CountUsableDepots(rows, 0, kNoPins), 0u);
+        EXPECT_EQ(CountUsableDepots(static_cast<const Row*>(nullptr), 5, kNoPins), 0u);
+    }
+
+    // Rows present but every gid 0: as useless as no row, so rejected.
+    TEST(ManifestHookLogicTest, RejectsListWhoseRowsAllLackAManifest) {
+        const Row rows[] = { {1, 0}, {2, 0}, {3, 0} };
+        EXPECT_TRUE(ShouldRejectEmptyDepotList(kLuaApp, true, CountUsableDepots(rows, 3, kNoPins), /*lua=*/true));
+    }
+
+    // One depot without a manifest on this branch is normal: a set with any
+    // real gid must still go through, or the app could never install.
+    TEST(ManifestHookLogicTest, AcceptsMixedListWithAtLeastOneManifest) {
+        const Row rows[] = { {1, 0}, {2, 0x1234}, {3, 0} };
+        EXPECT_FALSE(ShouldRejectEmptyDepotList(kLuaApp, true, CountUsableDepots(rows, 3, kNoPins), /*lua=*/true));
+    }
+
+    // Regression guard (review #1): all gids 0 but a lua pins the depots. The
+    // override pass fills the gids in after the guard, so v1.7.0 installed this
+    // app; the zero-gid guard must not start rejecting it.
+    TEST(ManifestHookLogicTest, AcceptsAllZeroListWhenTheDepotsArePinned) {
+        const Row rows[] = { {3768761, 0}, {3768762, 0} };
+        const auto pinned = [](uint32_t depot) { return depot == 3768761 || depot == 3768762; };
+        EXPECT_EQ(CountUsableDepots(rows, 2, pinned), 2u);
+        EXPECT_FALSE(ShouldRejectEmptyDepotList(kLuaApp, true, CountUsableDepots(rows, 2, pinned), /*lua=*/true));
+
+        const auto onePinned = [](uint32_t depot) { return depot == 3768762; };
+        EXPECT_EQ(CountUsableDepots(rows, 2, onePinned), 1u);
+    }
+
+    static_assert(CountUsableDepots(static_cast<const Row*>(nullptr), 0, kNoPins) == 0);
 
     // ── YldLoadDepotManifest pre-seed gate ───────────────────────────
 
