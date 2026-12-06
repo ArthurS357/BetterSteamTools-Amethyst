@@ -1,5 +1,24 @@
 # Changelog
 
+## [v1.8.1] - 2026-12-06
+
+Closes the network hole v1.8.0 left open in the Lua sandbox.
+
+### Breaking
+- **`http_get` / `http_post` exist only in `manifest.lua`.** They are no longer globals: every other `.lua` file in `stplug-in\` sees them as `nil` (also through `_G`, `rawget` or a case variant such as `HTTP_GET`). A `manifest.lua` is the file named exactly that (any case, any folder the engine scans); it runs with a private `_ENV` that holds the two functions and falls back to `_G` for everything else (`addappid` and friends work as before).
+- **`fetch_manifest_code` / `fetch_manifest_code_ex` are read from `manifest.lua` only.** A copy defined by any other `.lua` is ignored, so it can never run with network access later. Globals that `manifest.lua` assigns now live in its own `_ENV`, not in `_G`: other scripts cannot see them. `http_get` is spelled in lowercase there (the case-insensitive global lookup does not reach it).
+
+### Security
+- **Any `.lua` dropped in `stplug-in\` could make HTTP requests from inside `steam.exe`** (v1.8.0 left `http_get` / `http_post` as globals). Closed. A pack named `<appid>.lua` can no longer reach the network; only the one file you wrote for manifest codes can. Still not a boundary against a hostile `manifest.lua`: only keep one you wrote or read.
+- Deleting `manifest.lua` while Steam runs now drops its functions and its network access at once (before, they stayed until the restart).
+
+### Dropped
+- Nothing to remove: `ISteamAppList` has no declaration, struct or reference anywhere in the repository. `IClientApps` and the UI hooks are untouched.
+
+### Tests
+- `luaconfig_concurrency_test.cpp` (+2: only `manifest.lua` has http, a late pack stays blocked and cannot replace the callbacks, deleting `manifest.lua` drops them). Existing tests that used `http_get` or the callbacks from other file names now use `manifest.lua`.
+- Verified: 725/725 in Release and Debug (1 skipped: a symlink test), warnings 9/8 as before, `TokeerUri` the only export at ordinal 1, static `/MT` (imports: WINHTTP, bcrypt, KERNEL32, USER32, ADVAPI32).
+
 ## [v1.8.0] - Unreleased
 
 Selective port of upstream v1.1.0/v1.1.1 (P1, P2; security fixes R5, R6; scan R3) and a hardening of everything that could load foreign code. The upstream `dwmapi` proxy rewrite (P3) was dropped.

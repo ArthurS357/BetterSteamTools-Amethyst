@@ -66,6 +66,11 @@ namespace LuaConfig{
 
     static lua_State* g_lua_state = nullptr;
 
+    // Registry ref of the private _ENV table of manifest.lua, the only script that gets
+    // http_get/http_post (v1.8.1). LUA_NOREF until the first manifest.lua parse. Read and
+    // written only inside a LuaCall (g_luaMutex).
+    static int g_manifestEnvRef = LUA_NOREF;
+
     // Scope for any code touching Lua: holds g_luaMutex and owns a coroutine, a Lua
     // stack private to this call. That private stack is what lets LuaMutexRelease
     // run other Lua code mid-call: releasing the mutex on a shared stack would let
@@ -105,15 +110,27 @@ namespace LuaConfig{
 
     // Raw on purpose, for lookups made outside lua_pcall: a script can replace _G's
     // metatable, and an __index that raises (strict-mode style) would escape with no
-    // handler and abort Steam through the panic function. The contract this sets: only
-    // raw fields of _G count, so fetch_manifest_code* defined behind a custom __index
-    // or a proxying __newindex is not seen. The default case-insensitive __index never
-    // resolved these two names, so ordinary scripts see no difference.
-    static void PushRawGlobal(lua_State* L, const char* name) {
-        lua_pushglobaltable(L);
+    // handler and abort Steam through the panic function. Only raw fields of manifest.lua's
+    // _ENV count, so fetch_manifest_code* defined by any other script is never seen (v1.8.1):
+    // that is what keeps http_get/http_post out of everything but manifest.lua.
+    static void PushManifestFn(lua_State* L, const char* name) {
+        if (g_manifestEnvRef == LUA_NOREF) {
+            lua_pushnil(L);
+            return;
+        }
+        lua_rawgeti(L, LUA_REGISTRYINDEX, g_manifestEnvRef);
         lua_pushstring(L, name);
         lua_rawget(L, -2);
         lua_remove(L, -2);
+    }
+
+    // True for a file named manifest.lua (any case, any folder). filePath is UTF-8.
+    static bool IsManifestLua(const std::string& filePath) {
+        std::string name = OSTPlatform::Encoding::PathToUtf8(
+            OSTPlatform::Encoding::Utf8ToPath(filePath).filename());
+        for (char& ch : name)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return name == "manifest.lua";
     }
 
     // True when the first token of `chunk` (after blanks and comments) is the keyword
@@ -250,6 +267,8 @@ namespace LuaConfig{
     }
 
     // ── Lua HTTP helpers ──────────────────────────────────────────
+    // v1.8.1: NOT globals. They live only in manifest.lua's private _ENV (see
+    // PushManifestEnv), so every other .lua file sees http_get/http_post as nil.
     //   http_get(url [, headers]) → body, status_code
     //     headers: optional table, e.g. {["Accept"]="application/json"}
     //
@@ -321,6 +340,27 @@ namespace LuaConfig{
             lua_pushstring(L, "HTTP request failed");
         }
         return 2;
+    }
+
+    // Pushes manifest.lua's _ENV, creating it on first use: a table holding http_get and
+    // http_post, falling back to _G for everything else. Functions and globals manifest.lua
+    // defines land here, not in _G, and persist across reloads like globals always did.
+    static void PushManifestEnv(lua_State* L) {
+        if (g_manifestEnvRef != LUA_NOREF) {
+            lua_rawgeti(L, LUA_REGISTRYINDEX, g_manifestEnvRef);
+            return;
+        }
+        lua_newtable(L);
+        lua_pushcfunction(L, lua_http_get);
+        lua_setfield(L, -2, "http_get");
+        lua_pushcfunction(L, lua_http_post);
+        lua_setfield(L, -2, "http_post");
+        lua_newtable(L);
+        lua_pushglobaltable(L);
+        lua_setfield(L, -2, "__index");
+        lua_setmetatable(L, -2);
+        lua_pushvalue(L, -1);
+        g_manifestEnvRef = luaL_ref(L, LUA_REGISTRYINDEX);
     }
 
     // ── Case-insensitive global function lookup ─────────────────
@@ -681,8 +721,6 @@ namespace LuaConfig{
         register_func(g_lua_state, "forcedenuvo", lua_forcedenuvo);
         register_func(g_lua_state, "seteticketurl", lua_seteticketurl);
         register_func(g_lua_state, "setmanifestid", lua_setManifestid);
-        register_func(g_lua_state, "http_get", lua_http_get);
-        register_func(g_lua_state, "http_post", lua_http_post);
         register_func(g_lua_state, "setappticket", lua_setAppticket);
         register_func(g_lua_state, "seteticket", lua_setEticket);
         register_func(g_lua_state, "setstat", lua_setStat);
@@ -819,7 +857,7 @@ namespace LuaConfig{
         LuaCall call;
         lua_State* L = call.get();
 
-        PushRawGlobal(L, "fetch_manifest_code");
+        PushManifestFn(L, "fetch_manifest_code");
         lua_pushinteger(L, static_cast<lua_Integer>(gid));
 
         if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
@@ -873,7 +911,7 @@ namespace LuaConfig{
         LuaCall call;
         lua_State* L = call.get();
 
-        PushRawGlobal(L, "fetch_manifest_code_ex");
+        PushManifestFn(L, "fetch_manifest_code_ex");
         lua_pushinteger(L, static_cast<lua_Integer>(app_id));
         lua_pushinteger(L, static_cast<lua_Integer>(depot_id));
         lua_pushinteger(L, static_cast<lua_Integer>(gid));
@@ -979,6 +1017,18 @@ namespace LuaConfig{
             stats = UnloadFileLocked(filePath);
         }
         LogUnload(filePath, stats);
+
+        // Deleting manifest.lua also drops its _ENV, so its functions (and its network
+        // access) go away now instead of lingering until Steam restarts.
+        if (IsManifestLua(filePath)) {
+            std::scoped_lock lock(g_luaMutex);
+            if (g_manifestEnvRef != LUA_NOREF) {
+                luaL_unref(g_lua_state, LUA_REGISTRYINDEX, g_manifestEnvRef);
+                g_manifestEnvRef = LUA_NOREF;
+            }
+            g_hasManifestCodeFunc = false;
+            g_hasManifestCodeFuncEx = false;
+        }
     }
 
     std::vector<AppId_t> TakePendingRemovals() {
@@ -1071,6 +1121,16 @@ namespace LuaConfig{
 
             t_stagedOps = &stagedOps;
             std::string chunk, line;
+            // Only manifest.lua runs with the _ENV that holds http_get/http_post (v1.8.1).
+            const bool isManifest = IsManifestLua(filePath);
+            const auto loadChunk = [&] {
+                const int rc = luaL_loadstring(L, chunk.c_str());
+                if (rc == LUA_OK && isManifest) {
+                    PushManifestEnv(L);
+                    lua_setupvalue(L, -2, 1);   // a main chunk's only upvalue is _ENV
+                }
+                return rc;
+            };
             int lineNo = 0;
             // Each complete statement runs as its own chunk, so one failing call does not
             // stop the rest of the file. A top-level `local` only lives as long as its
@@ -1108,7 +1168,7 @@ namespace LuaConfig{
                 if (holdFrom) continue;
 
                 lua_settop(L, 0);
-                const int rc = luaL_loadstring(L, chunk.c_str());
+                const int rc = loadChunk();
                 if (rc == LUA_OK && StartsWithLocal(chunk)) {
                     lua_settop(L, 0);
                     // The chunk may span several lines; Lua numbers the held chunk's
@@ -1120,7 +1180,7 @@ namespace LuaConfig{
             }
             if (holdFrom) {
                 lua_settop(L, 0);
-                const int rc = luaL_loadstring(L, chunk.c_str());
+                const int rc = loadChunk();
                 if (rc == LUA_ERRSYNTAX) {
                     [[maybe_unused]] const char* err = lua_tostring(L, -1);
                     LOG_WARN("{}:{}: {}", OSTPlatform::Encoding::PathToUtf8(path.filename()), holdFrom,
@@ -1140,7 +1200,7 @@ namespace LuaConfig{
             // Check for manifest code functions after parsing. Each flag is stored
             // once (not reset to false first) so a concurrent HasManifestCodeFunc*()
             // never sees a transient false while the function is still defined.
-            PushRawGlobal(L, "fetch_manifest_code");
+            PushManifestFn(L, "fetch_manifest_code");
             const bool hasCodeFunc = lua_isfunction(L, -1);
             lua_pop(L, 1);
             g_hasManifestCodeFunc = hasCodeFunc;
@@ -1148,7 +1208,7 @@ namespace LuaConfig{
                 LOG_INFO("manifest.lua: fetch_manifest_code found");
             }
 
-            PushRawGlobal(L, "fetch_manifest_code_ex");
+            PushManifestFn(L, "fetch_manifest_code_ex");
             const bool hasCodeFuncEx = lua_isfunction(L, -1);
             lua_pop(L, 1);
             g_hasManifestCodeFuncEx = hasCodeFuncEx;

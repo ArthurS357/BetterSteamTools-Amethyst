@@ -311,7 +311,7 @@ Basic function that receives only the manifest GID.
 
 Extended function that receives `app_id`, `depot_id`, and `gid`. Allows constructing API endpoints that require app identification.
 
-The C++ runtime provides two Lua helpers:
+The C++ runtime provides two Lua helpers, **only inside `manifest.lua`** (v1.8.1). Other `.lua` files see them as `nil`, and `fetch_manifest_code*` defined outside `manifest.lua` is ignored:
 
 | Function | Signature | Returns |
 |----------|-----------|---------|

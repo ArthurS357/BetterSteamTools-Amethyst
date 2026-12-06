@@ -25,7 +25,9 @@ level = "debug"
 #
 # --- manifest.lua reference ---
 # The C++ side provides http_get(url [, headers]) and
-# http_post(url, body [, headers]) to Lua scripts.  Both return
+# http_post(url, body [, headers]) to manifest.lua ONLY (v1.8.1): any other
+# .lua file sees them as nil, and fetch_manifest_code* defined outside
+# manifest.lua is ignored.  Both return
 # (body_string, status_code) on success, or (nil, error_msg) on failure.
 #
 # -- Example: try wudrm (plain-text uint64), fall back to steamrun (JSON).

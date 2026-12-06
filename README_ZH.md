@@ -244,7 +244,7 @@ powershell -ExecutionPolicy Bypass -File .\enable-denuvo-compat.ps1 -Remove
 
 扩展函数，接收 `app_id`、`depot_id` 和 `gid`。允许构造需要应用识别的 API 端点
 
-C++ 运行时提供两个 Lua 辅助函数：
+C++ 运行时提供两个 Lua 辅助函数，**仅在 `manifest.lua` 内可用**（v1.8.1）。其他 `.lua` 文件中它们为 `nil`，在 `manifest.lua` 之外定义的 `fetch_manifest_code*` 会被忽略：
 
 | 函数 | 签名 | 返回值 |
 |------|------|--------|

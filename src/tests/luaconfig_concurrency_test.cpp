@@ -44,12 +44,14 @@ namespace {
     bool g_httpEntered = false;
     bool g_httpReleased = false;
     std::wstring g_httpLastHeaders;
+    std::atomic<int> g_httpCalls{0};
 }
 
 // ── Link-time fakes ─────────────────────────────────────────────
 namespace OSTPlatform::Http {
     Result Execute(const wchar_t*, const char* url, const void*, uint32_t, const wchar_t* headers,
                    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+        ++g_httpCalls;
         if (headers) {
             std::scoped_lock lock(g_httpMutex);
             g_httpLastHeaders = headers;
@@ -147,12 +149,13 @@ namespace {
 // production), the previous version must stay fully visible and the new one must
 // not leak out partially.
 TEST_F(LuaConfigConcurrency, ReloadSwapsAtomicallyWithNoGapWhileScriptIsBlocked) {
-    const std::string file = WriteLua("swap.lua", "addappid(1001)\naddappid(1003)\n");
+    // manifest.lua: the only file with http_get (v1.8.1).
+    const std::string file = WriteLua("manifest.lua", "addappid(1001)\naddappid(1003)\n");
     LuaConfig::ParseFile(file);
     ASSERT_TRUE(LuaConfig::HasDepot(1001, false));
     ASSERT_TRUE(LuaConfig::HasDepot(1003, false));
 
-    WriteLua("swap.lua", "addappid(1001)\nhttp_get('test://block')\naddappid(1002)\n");
+    WriteLua("manifest.lua", "addappid(1001)\nhttp_get('test://block')\naddappid(1002)\n");
     ParseParkedInHttp parse(file);
     ASSERT_TRUE(parse.Parked());
 
@@ -229,11 +232,15 @@ TEST_F(LuaConfigConcurrency, FailingStatementDoesNotBlockAReload) {
 // finds a parked coroutine with a stack worth shrinking: Lua reallocates a stack out
 // from under its owner here, which ASan would catch if the owner kept a pointer.
 TEST_F(LuaConfigConcurrency, ManifestCallbackRunsWhileAParseIsBlockedInHttp) {
-    LuaConfig::ParseFile(WriteLua("manifest.lua",
-        "function fetch_manifest_code(gid) collectgarbage() addappid(5009) return \"777\" end\n"));
+    const std::string blocker = WriteLua("manifest.lua",
+        "function fetch_manifest_code(gid) collectgarbage() addappid(5009) return \"777\" end\n");
+    LuaConfig::ParseFile(blocker);
     ASSERT_TRUE(LuaConfig::HasManifestCodeFunc());
 
-    const std::string blocker = WriteLua("blocker.lua",
+    // The reload of the same manifest.lua is what parks in HTTP; the callback from its
+    // previous version stays callable meanwhile.
+    WriteLua("manifest.lua",
+        "function fetch_manifest_code(gid) collectgarbage() addappid(5009) return \"777\" end\n"
         "local function deep(n) if n == 0 then return 0 end return 1 + deep(n - 1) end "
         "deep(10000) http_get('test://block')\n"
         "addappid(5001)\n");
@@ -259,7 +266,7 @@ TEST_F(LuaConfigConcurrency, ManifestCallbackRunsWhileAParseIsBlockedInHttp) {
 
 // A table value used to reach std::string as a null pointer and take Steam down.
 TEST_F(LuaConfigConcurrency, MalformedHttpHeadersAreSkippedAndValidOnesKept) {
-    const std::string file = WriteLua("headers.lua",
+    const std::string file = WriteLua("manifest.lua",
         "http_get('test://ok', {Accept='json', ['X-Count']=5, nested={}, flag=true, [1]='array'})\n"
         "addappid(7001)\n");
     LuaConfig::ParseFile(file);
@@ -286,8 +293,9 @@ TEST_F(LuaConfigConcurrency, MalformedHttpHeadersAreSkippedAndValidOnesKept) {
 TEST_F(LuaConfigConcurrency, GlobalLookupsSurviveARaisingIndexMetamethod) {
     uint64_t code = 0;
 
-    // ParseFile's lookup of the undefined fetch_manifest_code_ex.
-    LuaConfig::ParseFile(WriteLua("strict.lua",
+    // ParseFile's lookup of the undefined fetch_manifest_code_ex. Both files are
+    // manifest.lua: only it can define the callbacks (v1.8.1).
+    LuaConfig::ParseFile(WriteLua("manifest.lua",
         "saved_global_mt = getmetatable(_G)\n"
         "function fetch_manifest_code(gid) fetch_manifest_code = nil return '777' end\n"
         "setmetatable(_G, {__index = function(t, k) error('strict: undefined ' .. k) end})\n"));
@@ -302,7 +310,7 @@ TEST_F(LuaConfigConcurrency, GlobalLookupsSurviveARaisingIndexMetamethod) {
 
     // ParseFile's lookup of the now-removed fetch_manifest_code, then the same
     // self-removal through the _ex entry point.
-    LuaConfig::ParseFile(WriteLua("strict_ex.lua",
+    LuaConfig::ParseFile(WriteLua("manifest.lua",
         "function fetch_manifest_code_ex(app, depot, gid) fetch_manifest_code_ex = nil return '778' end\n"));
     EXPECT_FALSE(LuaConfig::HasManifestCodeFunc());
     EXPECT_TRUE(LuaConfig::HasManifestCodeFuncEx());
@@ -310,7 +318,7 @@ TEST_F(LuaConfigConcurrency, GlobalLookupsSurviveARaisingIndexMetamethod) {
     EXPECT_EQ(code, 778u);
     EXPECT_FALSE(LuaConfig::CallManifestFetchCodeEx(1, 2, 42, &code));
 
-    LuaConfig::ParseFile(WriteLua("unstrict.lua", "setmetatable(_G, saved_global_mt)\n"));
+    LuaConfig::ParseFile(WriteLua("manifest.lua", "setmetatable(_G, saved_global_mt)\n"));
 }
 
 // Readers, reloaders and manifest callers all at once. Besides surviving, it asserts
@@ -321,8 +329,8 @@ TEST_F(LuaConfigConcurrency, StressReadersReloadersAndManifestCalls) {
     constexpr AppId_t kReloadedId = 6001;
     const std::string key(64, 'a');
 
-    const std::string stable = WriteLua("stable.lua", "addappid(6000)\nhttp_get('test://ok')\n");
-    const std::string reloaded = WriteLua("reloaded.lua",
+    const std::string stable = WriteLua("stable.lua", "addappid(6000)\n");
+    const std::string reloaded = WriteLua("manifest.lua",
         "function fetch_manifest_code(gid) return http_get('test://ok') end\n"
         "addappid(6001, 1, '" + key + "')\n"
         "addtoken(6001, '1234')\n"
@@ -553,4 +561,58 @@ TEST_F(LuaConfigConcurrency, ScriptsCannotReachDllsProcessesOrFiles) {
     EXPECT_TRUE(LuaConfig::HasDepot(8001, false)) << "a dangerous library or loader is reachable";
     EXPECT_TRUE(LuaConfig::HasDepot(8002, false)) << "a safe library went missing";
     LuaConfig::UnloadFile(file);
+}
+
+// v1.8.1: http_get/http_post exist only for manifest.lua. A pack dropped into stplug-in\
+// cannot make a request, not by name, not by case variant, not through _G, and cannot
+// register a manifest callback that would run with network access later.
+TEST_F(LuaConfigConcurrency, OnlyManifestLuaHasHttp) {
+    LuaConfig::UnloadFile(WriteLua("manifest.lua", ""));   // clean slate: drops manifest.lua's _ENV
+    ASSERT_FALSE(LuaConfig::HasManifestCodeFunc());
+    const int callsBefore = g_httpCalls.load();
+
+    const std::string pack = WriteLua("pack.lua",
+        "if http_get == nil and http_post == nil then addappid(8101) end\n"
+        "if HTTP_GET == nil and Http_Post == nil and _G.http_get == nil and rawget(_G, 'http_post') == nil then addappid(8102) end\n"
+        "http_get('test://ok')\n"                      // errors (nil call) and is skipped
+        "http_post('test://ok', 'x')\n"
+        "function fetch_manifest_code(gid) return '999' end\n"
+        "function fetch_manifest_code_ex(a, d, gid) return '999' end\n");
+    LuaConfig::ParseFile(pack);
+
+    EXPECT_TRUE(LuaConfig::HasDepot(8101, false)) << "http_get/http_post are reachable as globals";
+    EXPECT_TRUE(LuaConfig::HasDepot(8102, false)) << "http reachable through a case variant or _G";
+    EXPECT_EQ(g_httpCalls.load(), callsBefore) << "a non-manifest script made a request";
+    EXPECT_FALSE(LuaConfig::HasManifestCodeFunc()) << "a non-manifest script registered fetch_manifest_code";
+    EXPECT_FALSE(LuaConfig::HasManifestCodeFuncEx());
+    LuaConfig::UnloadFile(pack);
+}
+
+TEST_F(LuaConfigConcurrency, ManifestLuaKeepsHttpAndOthersStayBlockedAfterIt) {
+    const std::string manifest = WriteLua("manifest.lua",
+        "function fetch_manifest_code(gid) local body, status = http_get('test://ok') if status == 200 then return body end end\n"
+        "if http_get and http_post and not rawget(_G, 'http_get') then addappid(8201) end\n");
+    LuaConfig::ParseFile(manifest);
+    EXPECT_TRUE(LuaConfig::HasDepot(8201, false)) << "manifest.lua lost http_get/http_post, or they leaked into _G";
+    ASSERT_TRUE(LuaConfig::HasManifestCodeFunc());
+    uint64_t code = 0;
+    EXPECT_TRUE(LuaConfig::CallManifestFetchCode(1, &code));
+    EXPECT_EQ(code, 777u);
+
+    // Parsed after manifest.lua ran: still nothing, and its own callbacks are ignored.
+    const std::string pack = WriteLua("late.lua",
+        "if http_get == nil and http_post == nil then addappid(8202) end\n"
+        "function fetch_manifest_code_ex(a, d, gid) return '999' end\n");
+    LuaConfig::ParseFile(pack);
+    EXPECT_TRUE(LuaConfig::HasDepot(8202, false));
+    EXPECT_FALSE(LuaConfig::HasManifestCodeFuncEx());
+    EXPECT_TRUE(LuaConfig::CallManifestFetchCode(1, &code)) << "manifest.lua's callback was replaced by another file";
+
+    // Deleting manifest.lua takes its callbacks (and its network access) with it.
+    LuaConfig::UnloadFile(manifest);
+    EXPECT_FALSE(LuaConfig::HasManifestCodeFunc());
+    EXPECT_FALSE(LuaConfig::CallManifestFetchCode(1, &code));
+    LuaConfig::UnloadFile(manifest);
+    LuaConfig::UnloadFile(pack);
+    LuaConfig::UnloadFile(manifest);
 }
