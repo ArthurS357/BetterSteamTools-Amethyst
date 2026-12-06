@@ -13,6 +13,10 @@
 #include <unordered_set>
 
 namespace PipeManager::Injection {
+
+// [[inject]] is compiled out unless built with -DOST_ENABLE_INJECT=ON: no toml
+// setting can turn it on in a default build.
+#ifdef OST_ENABLE_INJECT
 namespace {
 
     // Keyed on (process, path) so each DLL injects at most once per process
@@ -87,5 +91,15 @@ void Apply(const PipeContext& ctx) {
         }
     }
 }
+
+#else
+
+void Apply(const PipeContext&) {
+    if (!Config::injectDlls.empty()) {
+        LOG_INJECT_WARN("[[inject]] ignored: DLL injection is not compiled into this build");
+    }
+}
+
+#endif // OST_ENABLE_INJECT
 
 } // namespace PipeManager::Injection

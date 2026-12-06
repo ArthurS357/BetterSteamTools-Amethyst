@@ -56,6 +56,8 @@ AmethystTool es un fork de OpenSteamTools reforzado en privacidad. Diferencias d
 - Añadir, modificar, eliminar o sobrescribir archivos `.lua` en cualquier directorio supervisado activa automáticamente una recarga. No se necesita reiniciar ni alternar entre modo desconectado/conectado.
 
 ### Inyección
+> **No incluido en las compilaciones por defecto (v1.8.0).** Recompila con `-DOST_ENABLE_INJECT=ON`. CloudRedirect (`[cloud]`) requiere `-DOST_ENABLE_CLOUD_REDIRECT=ON`. Además, los `.lua` se ejecutan aislados (sin `os`, `io`, `package`, `debug`, `load`, `dofile`, `loadfile`).
+
 - Añade inyección opcional de DLL en procesos de juego mediante una o varias entradas `[[inject]]` en `amethysttool.toml`.
 - Cada entrada define un `path` (un nombre simple se resuelve junto a `steam.exe`; una ruta absoluta se usa tal cual) y condiciones opcionales — `when_cmdline` (subcadena requerida en el comando de lanzamiento), `when_appids` (restringir a appids concretos) y `all_games` (`true` = todos los juegos, `false` = solo juegos añadidos por Lua). Un DLL se inyecta cuando coinciden *todas* las condiciones que define; varias entradas pueden apuntar al mismo juego y cada DLL se inyecta como máximo una vez.
 
@@ -166,6 +168,7 @@ enable_api = false
 [lua]
 paths = []
 
+# Requiere compilar con -DOST_ENABLE_INJECT=ON; si no, se ignora.
 # Inyección opcional de DLL en procesos de juego. Cada entrada [[inject]] se carga
 # cuando coinciden todas las condiciones que define.
 # [[inject]]

@@ -640,8 +640,26 @@ namespace LuaConfig{
         g_lua_state = luaL_newstate();
         if (!g_lua_state)
             return false;
-        // Load standard Lua libraries.
-        luaL_openlibs(g_lua_state);
+        // Sandbox (v1.8.0): .lua files are untrusted and run inside steam.exe, so only
+        // libraries with no reach outside the interpreter are opened. No package
+        // (loadlib/require load DLLs), os (processes, files), io or debug.
+        static constexpr luaL_Reg kSafeLibs[] = {
+            {"_G",              luaopen_base},
+            {LUA_COLIBNAME,     luaopen_coroutine},
+            {LUA_TABLIBNAME,    luaopen_table},
+            {LUA_STRLIBNAME,    luaopen_string},
+            {LUA_MATHLIBNAME,   luaopen_math},
+            {LUA_UTF8LIBNAME,   luaopen_utf8},
+        };
+        for (const luaL_Reg& lib : kSafeLibs) {
+            luaL_requiref(g_lua_state, lib.name, lib.func, 1);
+            lua_pop(g_lua_state, 1);
+        }
+        // The base library still reads files and loads bytecode, which can corrupt memory.
+        for (const char* name : {"dofile", "loadfile", "load"}) {
+            lua_pushnil(g_lua_state);
+            lua_setglobal(g_lua_state, name);
+        }
 
         // Set up case-insensitive global lookup via __index on _G's metatable.
         lua_getglobal(g_lua_state, "_G");

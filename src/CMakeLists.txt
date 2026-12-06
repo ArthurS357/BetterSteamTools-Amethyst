@@ -277,6 +277,16 @@ if(MSVC)
         PROPERTIES COMPILE_OPTIONS "/W0")
 endif()
 
+# Loading third-party DLLs ([[inject]] into game processes, [cloud] CloudRedirect
+# into Steam) is compiled out by default (v1.8.0). No config file can enable it.
+option(OST_ENABLE_INJECT "Compile in [[inject]] DLL injection into game processes" OFF)
+option(OST_ENABLE_CLOUD_REDIRECT "Compile in the [cloud] CloudRedirect DLL host" OFF)
+foreach(flag OST_ENABLE_INJECT OST_ENABLE_CLOUD_REDIRECT)
+    if(${flag})
+        target_compile_definitions(AmethystTool PRIVATE ${flag})
+    endif()
+endforeach()
+
 # Backend endpoint for on-demand eticket minting (strict Denuvo titles that bind
 # their encrypted app ticket to a launch nonce). Empty by default: the feature is
 # off and the DLL never makes a network request. Point your own build at your own
