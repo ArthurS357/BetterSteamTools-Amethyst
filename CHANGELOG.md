@@ -5,19 +5,21 @@
 Closes the network hole v1.8.0 left open in the Lua sandbox.
 
 ### Breaking
-- **`http_get` / `http_post` exist only in `manifest.lua`.** They are no longer globals: every other `.lua` file in `stplug-in\` sees them as `nil` (also through `_G`, `rawget` or a case variant such as `HTTP_GET`). A `manifest.lua` is the file named exactly that (any case, any folder the engine scans); it runs with a private `_ENV` that holds the two functions and falls back to `_G` for everything else (`addappid` and friends work as before).
+- **`http_get` / `http_post` exist only in `manifest.lua`.** They are no longer globals: every other `.lua` file in `stplug-in\` sees them as `nil` (also through `_G`, `rawget` or a case variant such as `HTTP_GET`). A `manifest.lua` is the file named exactly that (any case, any folder the engine scans); it runs with a private `_ENV` that holds the two functions and falls back to a copy of the standard library and engine functions taken before any script ran (`addappid` and friends, case variants included, work as before). Another file's global is reached only as `_G.name`, which other files control: never pass `http_get` / `http_post` or a `manifest.lua` function to anything read through `_G`.
+- **Extending `string` works as `string.x(s)`, no longer as `s:x()`**, in every `.lua`: string methods go through the original library, which no script can reach now. `getmetatable("")` returns `"locked"`.
 - **`fetch_manifest_code` / `fetch_manifest_code_ex` are read from `manifest.lua` only.** A copy defined by any other `.lua` is ignored, so it can never run with network access later. Globals that `manifest.lua` assigns now live in its own `_ENV`, not in `_G`: other scripts cannot see them. `http_get` is spelled in lowercase there (the case-insensitive global lookup does not reach it).
 
 ### Security
 - **Any `.lua` dropped in `stplug-in\` could make HTTP requests from inside `steam.exe`** (v1.8.0 left `http_get` / `http_post` as globals). Closed. A pack named `<appid>.lua` can no longer reach the network; only the one file you wrote for manifest codes can. Still not a boundary against a hostile `manifest.lua`: only keep one you wrote or read.
 - Deleting `manifest.lua` while Steam runs now drops its functions and its network access at once (before, they stayed until the restart).
+- **A pack could still catch `http_get` by replacing a builtin `manifest.lua` passes it to** (pre-release audit, M1): a pack that set `pcall`, `string.gsub` or `table.sort` in `_G`, or swapped string methods through `getmetatable("").__index`, received `http_get` (or a `manifest.lua` closure) from a call such as `pcall(http_get, url)`. `manifest.lua` now resolves names through the pre-script copy, packs get their own copy of `string`, and the string metatable is hidden (`getmetatable("")` returns `"locked"`).
 
 ### Dropped
 - Nothing to remove: `ISteamAppList` has no declaration, struct or reference anywhere in the repository. `IClientApps` and the UI hooks are untouched.
 
 ### Tests
-- `luaconfig_concurrency_test.cpp` (+2: only `manifest.lua` has http, a late pack stays blocked and cannot replace the callbacks, deleting `manifest.lua` drops them). Existing tests that used `http_get` or the callbacks from other file names now use `manifest.lua`.
-- Verified: 725/725 in Release and Debug (1 skipped: a symlink test), warnings 9/8 as before, `TokeerUri` the only export at ordinal 1, static `/MT` (imports: WINHTTP, bcrypt, KERNEL32, USER32, ADVAPI32).
+- `luaconfig_concurrency_test.cpp` (+3: only `manifest.lua` has http, a late pack stays blocked and cannot replace the callbacks, deleting `manifest.lua` drops them, a pack that poisons `pcall` / `string.gsub` / `table.sort` / string methods catches nothing). Existing tests that used `http_get` or the callbacks from other file names now use `manifest.lua`.
+- Verified: 726/726 in Release and Debug (1 skipped: a symlink test), warnings 9/8 as before, `TokeerUri` the only export at ordinal 1, static `/MT` (imports: WINHTTP, bcrypt, KERNEL32, USER32, ADVAPI32).
 
 ## [v1.8.0] - Unreleased
 

@@ -237,7 +237,7 @@ Función básica que recibe únicamente el GID del manifiesto.
 ### `fetch_manifest_code_ex(app_id, depot_id, gid)` *(recomendado)*
 Función extendida que recibe `app_id`, `depot_id` y `gid`. Permite construir endpoints de API que requieran la identificación de la aplicación.
 
-El entorno de ejecución (runtime) en C++ proporciona dos funciones auxiliares de Lua, **solo dentro de `manifest.lua`** (v1.8.1). Los demás archivos `.lua` las ven como `nil` y `fetch_manifest_code*` definido fuera de `manifest.lua` se ignora:
+El entorno de ejecución (runtime) en C++ proporciona dos funciones auxiliares de Lua, **solo dentro de `manifest.lua`** (v1.8.1). Los demás archivos `.lua` las ven como `nil` y `fetch_manifest_code*` definido fuera de `manifest.lua` se ignora. `manifest.lua` ve la biblioteca estándar y las funciones del motor tal como estaban antes de ejecutar cualquier script, así que otro archivo no puede sustituirlas; la global de otro archivo solo se alcanza como `_G.name`. Nunca pases `http_get`/`http_post` ni una función de `manifest.lua` a algo leído a través de `_G`: lo controlan otros archivos. En cualquier `.lua`, una función añadida a `string` se llama como `string.x(s)`, no `s:x()`:
 
 
 | Function | Signature | Returns |

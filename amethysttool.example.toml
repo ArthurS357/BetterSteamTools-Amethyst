@@ -27,7 +27,11 @@ level = "debug"
 # The C++ side provides http_get(url [, headers]) and
 # http_post(url, body [, headers]) to manifest.lua ONLY (v1.8.1): any other
 # .lua file sees them as nil, and fetch_manifest_code* defined outside
-# manifest.lua is ignored.  Both return
+# manifest.lua is ignored.  manifest.lua sees the standard library and the
+# engine functions as they were before any script ran (another .lua cannot
+# swap them); another file's global is reached only as _G.name.  Never pass
+# http_get/http_post or a manifest.lua function to anything read through _G:
+# other files control it.  Both return
 # (body_string, status_code) on success, or (nil, error_msg) on failure.
 #
 # -- Example: try wudrm (plain-text uint64), fall back to steamrun (JSON).

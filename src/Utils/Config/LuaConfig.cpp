@@ -71,6 +71,12 @@ namespace LuaConfig{
     // written only inside a LuaCall (g_luaMutex).
     static int g_manifestEnvRef = LUA_NOREF;
 
+    // Registry ref of what manifest.lua's _ENV falls back to: copies of _G and of each
+    // library table, taken in Initialize before any script ran (audit M1). Falling back to
+    // the live _G let a pack replace pcall, string.gsub, ... and catch http_get when
+    // manifest.lua passed it along. Set once, under g_luaMutex.
+    static int g_manifestBaseRef = LUA_NOREF;
+
     // Scope for any code touching Lua: holds g_luaMutex and owns a coroutine, a Lua
     // stack private to this call. That private stack is what lets LuaMutexRelease
     // run other Lua code mid-call: releasing the mutex on a shared stack would let
@@ -343,8 +349,12 @@ namespace LuaConfig{
     }
 
     // Pushes manifest.lua's _ENV, creating it on first use: a table holding http_get and
-    // http_post, falling back to _G for everything else. Functions and globals manifest.lua
-    // defines land here, not in _G, and persist across reloads like globals always did.
+    // http_post, falling back to the Initialize-time copy of the libraries (not the live
+    // _G: audit M1). Other scripts' globals are reached only through an explicit _G.name,
+    // which packs control: manifest.lua must never pass http_get/http_post or its own
+    // functions to anything read through _G.
+    // Functions and globals manifest.lua defines land here, not in _G, and persist across
+    // reloads like globals always did.
     static void PushManifestEnv(lua_State* L) {
         if (g_manifestEnvRef != LUA_NOREF) {
             lua_rawgeti(L, LUA_REGISTRYINDEX, g_manifestEnvRef);
@@ -356,7 +366,7 @@ namespace LuaConfig{
         lua_pushcfunction(L, lua_http_post);
         lua_setfield(L, -2, "http_post");
         lua_newtable(L);
-        lua_pushglobaltable(L);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, g_manifestBaseRef);
         lua_setfield(L, -2, "__index");
         lua_setmetatable(L, -2);
         lua_pushvalue(L, -1);
@@ -672,6 +682,58 @@ namespace LuaConfig{
         return 0;
     }
 
+    // Pushes a new table holding the raw fields of the table at idx.
+    static void PushShallowCopy(lua_State* L, int idx) {
+        idx = lua_absindex(L, idx);
+        lua_newtable(L);
+        lua_pushnil(L);
+        while (lua_next(L, idx)) {      // copy, key, value
+            lua_pushvalue(L, -2);
+            lua_insert(L, -2);          // copy, key, key, value
+            lua_rawset(L, -4);          // copy, key
+        }
+    }
+
+    // Audit M1. Must run before any script: it copies what Initialize installed.
+    //  - manifest.lua's fallback: a copy of _G where each library table is itself a copy
+    //    and _G still means the real _G. Case variants (addAppId) resolve as in _G.
+    //  - packs get their own copy of `string`, and the original, which every string's
+    //    methods go through, is hidden: getmetatable("") returns __metatable instead.
+    //    So `function string.x` is callable as string.x(s) but not as s:x(). Forwarding
+    //    unknown methods to the packs' copy was rejected: manifest.lua's own s:x() would
+    //    then run a pack's string.x.
+    static void IsolateManifestBuiltins(lua_State* L) {
+        lua_pushglobaltable(L);
+        PushShallowCopy(L, -1);                         // _G, base
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {                       // _G, base, key, value
+            if (lua_istable(L, -1) && !lua_rawequal(L, -1, -4)) {
+                PushShallowCopy(L, -1);
+                lua_pushvalue(L, -3);
+                lua_insert(L, -2);                      // _G, base, key, value, key, copy
+                lua_rawset(L, -5);
+            }
+            lua_pop(L, 1);
+        }
+        lua_newtable(L);
+        lua_pushcfunction(L, case_insensitive_global_index);
+        lua_setfield(L, -2, "__index");
+        lua_setmetatable(L, -2);
+        g_manifestBaseRef = luaL_ref(L, LUA_REGISTRYINDEX);   // _G
+
+        lua_getfield(L, -1, LUA_STRLIBNAME);
+        PushShallowCopy(L, -1);
+        lua_setfield(L, -3, LUA_STRLIBNAME);            // _G, original string
+        lua_pop(L, 2);
+        lua_pushliteral(L, "");
+        if (lua_getmetatable(L, -1)) {
+            lua_pushliteral(L, "locked");
+            lua_setfield(L, -2, "__metatable");
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+    }
+
     // ── init ─────────────────────────────────────────────────────
     static bool Initialize() {
         std::scoped_lock lock(g_luaMutex);
@@ -724,6 +786,7 @@ namespace LuaConfig{
         register_func(g_lua_state, "setappticket", lua_setAppticket);
         register_func(g_lua_state, "seteticket", lua_setEticket);
         register_func(g_lua_state, "setstat", lua_setStat);
+        IsolateManifestBuiltins(g_lua_state);   // last: copies everything above
         return true;
     }
 

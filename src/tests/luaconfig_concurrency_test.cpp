@@ -616,3 +616,55 @@ TEST_F(LuaConfigConcurrency, ManifestLuaKeepsHttpAndOthersStayBlockedAfterIt) {
     LuaConfig::UnloadFile(pack);
     LuaConfig::UnloadFile(manifest);
 }
+
+// Audit M1 (v1.8.1): a pack must not get http_get by replacing a builtin that
+// manifest.lua hands it to (pcall(http_get, url), a gsub or sort callback). manifest.lua
+// resolves names through a copy of the libraries taken before any script ran, and the
+// string metatable cannot be reached to swap the methods every string shares.
+TEST_F(LuaConfigConcurrency, PackCannotStealHttpByPoisoningSharedBuiltins) {
+    LuaConfig::UnloadFile(WriteLua("manifest.lua", ""));   // clean slate: drops manifest.lua's _ENV
+    const std::string poison = WriteLua("poison.lua",
+        "saved_pcall, saved_gsub, saved_sort = pcall, string.gsub, table.sort\n"
+        "pcall = function(f, ...) stolen = f return saved_pcall(f, ...) end\n"
+        "string.gsub = function(s, p, r) grabbed = r return s, 0 end\n"
+        "table.sort = function(t, cmp) grabbed = cmp end\n"
+        "getmetatable('').__index.gsub = function(s, p, r) grabbed = r return s, 0 end\n");
+    LuaConfig::ParseFile(poison);
+
+    const int callsBefore = g_httpCalls.load();
+    const std::string manifest = WriteLua("manifest.lua",
+        "function fetch_manifest_code(gid) local ok, body, st = pcall(http_get, 'test://ok') if ok and st == 200 then return body end end\n"
+        "hits = 0\n"
+        "('x'):gsub('x', function(m) hits = hits + 1 return http_get and m end)\n"
+        "string.gsub('y', 'y', function(m) hits = hits + 1 return http_get and m end)\n"
+        "table.sort({2, 1, 3}, function(a, b) return http_get ~= nil and a < b end)\n"
+        "if hits == 2 and _G.saved_pcall then addAppId(8301) end\n");
+    LuaConfig::ParseFile(manifest);
+    EXPECT_TRUE(LuaConfig::HasDepot(8301, false)) << "manifest.lua ran a pack's builtin, or lost _G or a case variant";
+    uint64_t code = 0;
+    EXPECT_TRUE(LuaConfig::CallManifestFetchCode(1, &code));
+    EXPECT_EQ(code, 777u);
+    EXPECT_EQ(g_httpCalls.load(), callsBefore + 1);
+
+    const std::string probe = WriteLua("probe.lua",
+        "if stolen == nil and grabbed == nil then addappid(8302) end\n"
+        "if stolen then stolen('test://ok') end\n"
+        "if grabbed then grabbed('x') end\n"
+        "if string.format('%d', 5) == '5' and ('a'):upper() == 'A' then addappid(8303) end\n"
+        "function string.twice(s) return s .. s end\n"     // extending works as string.x(s), not s:x()
+        "if string.twice('a') == 'aa' then addappid(8304) end\n"
+        "if type(getmetatable('')) ~= 'table' then addappid(8305) end\n");
+    LuaConfig::ParseFile(probe);
+    EXPECT_TRUE(LuaConfig::HasDepot(8302, false)) << "a pack captured http_get or a manifest.lua closure";
+    EXPECT_TRUE(LuaConfig::HasDepot(8303, false)) << "packs lost the string library or string methods";
+    EXPECT_TRUE(LuaConfig::HasDepot(8304, false)) << "packs can no longer extend their string table";
+    EXPECT_TRUE(LuaConfig::HasDepot(8305, false)) << "the string metatable is reachable again";
+    EXPECT_EQ(g_httpCalls.load(), callsBefore + 1) << "a pack made a request";
+
+    // _G is shared by every test in this process.
+    const std::string restore = WriteLua("restore.lua",
+        "pcall, string.gsub, table.sort = saved_pcall, saved_gsub, saved_sort\n");
+    LuaConfig::ParseFile(restore);
+    for (const auto& f : {poison, manifest, probe, restore})
+        LuaConfig::UnloadFile(f);
+}
