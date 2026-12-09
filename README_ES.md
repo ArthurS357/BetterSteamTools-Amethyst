@@ -247,7 +247,7 @@ El entorno de ejecución (runtime) en C++ proporciona dos funciones auxiliares d
 
 `headers` es una tabla opcional: `{["Key"]="Value", ...}`.
 
-**Límites (v1.8.2).** Un script dispone de 5 s de CPU por llamada (la espera en `http_get`/`http_post` no cuenta) y de 128 MB de memoria; un bucle sin fin, incluso dentro de `pcall`, se detiene con un error. `collectgarbage` ya no existe. Una respuesta se corta, y la llamada falla, al pasar de 256 KB o tras 30 s de lectura. `manifest.lua` parte de un entorno limpio en cada recarga: una función o global de la versión anterior no persiste, y una recarga que produce un error conserva la versión anterior. `addappid` guarda una clave solo si tiene exactamente 64 dígitos hexadecimales.
+**Límites (v1.8.2).** Un script dispone de 5 s de CPU por llamada (la espera en `http_get`/`http_post` no cuenta), 128 MB de memoria Lua y como máximo 1 048 576 operaciones / 16 MB de cadenas de configuración por archivo; un bucle sin fin, incluso dentro de `pcall`, se detiene con un error y un archivo que excede el presupuesto se descarta. `collectgarbage` y `xpcall` ya no existen (`pcall` sigue), y `setmetatable` rechaza `__gc`. Una respuesta se corta, y la llamada falla, al pasar de 256 KB o tras 30 s de lectura. `manifest.lua` parte de un entorno limpio en cada recarga: una función o global de la versión anterior no persiste, y una recarga que produce un error conserva la versión anterior. `addappid` guarda una clave solo si tiene exactamente 64 dígitos hexadecimales.
 
 ### Compatibilidad con versiones de Steam
 

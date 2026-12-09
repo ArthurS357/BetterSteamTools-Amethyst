@@ -34,12 +34,14 @@ level = "debug"
 # other files control it.  Both return
 # (body_string, status_code) on success, or (nil, error_msg) on failure.
 #
-# Limits (v1.8.2): 5 s of CPU per call (time in http_get/http_post excluded) and
-# 128 MB of memory; collectgarbage does not exist.  A response over 256 KB, or one
-# that takes over 30 s to read, makes the call fail.  manifest.lua starts from a
-# clean environment on every reload: what the previous version defined does not
-# persist, and a reload with errors keeps the previous version.  addappid stores a
-# key only if it is exactly 64 hex digits.
+# Limits (v1.8.2): 5 s of CPU per call (time in http_get/http_post excluded),
+# 128 MB of Lua memory, and at most 1 048 576 config ops / 16 MB of staged
+# config strings per file; collectgarbage and xpcall do not exist (pcall stays),
+# and setmetatable refuses __gc.  A response over 256 KB, or one that takes over
+# 30 s to read, makes the call fail.  manifest.lua starts from a clean environment
+# on every reload: what the previous version defined does not persist, and a
+# reload with errors keeps the previous version.  addappid stores a key only if
+# it is exactly 64 hex digits.
 #
 # -- Example: try wudrm (plain-text uint64), fall back to steamrun (JSON).
 # -- Return a digit *string* to avoid double-precision loss > 2^53.

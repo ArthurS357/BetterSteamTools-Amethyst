@@ -320,7 +320,7 @@ The C++ runtime provides two Lua helpers, **only inside `manifest.lua`** (v1.8.1
 
 `headers` is an optional table: `{["Key"]="Value", ...}`.
 
-**Limits (v1.8.2).** A script gets 5 s of CPU per call (time waiting in `http_get`/`http_post` does not count) and 128 MB of memory; a loop that never ends, even inside `pcall`, is stopped with an error. `collectgarbage` is gone. A response is cut off, and the call fails, past 256 KB or after 30 s of reading. `manifest.lua` starts from a clean environment on every reload: a function or global the previous version defined does not persist, and a reload that raises an error keeps the previous version. `addappid` stores a key only if it is exactly 64 hex digits.
+**Limits (v1.8.2).** A script gets 5 s of CPU per call (time waiting in `http_get`/`http_post` does not count), 128 MB of Lua memory, and at most 1 048 576 config operations / 16 MB of staged config strings per file; a loop that never ends, even inside `pcall`, is stopped with an error and an over-budget file is discarded. `collectgarbage` and `xpcall` are gone (`pcall` stays), and `setmetatable` refuses `__gc`. A response is cut off, and the call fails, past 256 KB or after 30 s of reading. `manifest.lua` starts from a clean environment on every reload: a function or global the previous version defined does not persist, and a reload that raises an error keeps the previous version. `addappid` stores a key only if it is exactly 64 hex digits.
 
 ### Manifest via a custom endpoint
 
