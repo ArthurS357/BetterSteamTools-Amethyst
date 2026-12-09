@@ -64,35 +64,43 @@ namespace {
         }
     };
 
-    static IPCDispatch ResolveDispatch(void* pServer,HSteamPipe hSteamPipe,CUtlBuffer* pRead)
+    // The one InterfaceCall header of a message, parsed once per message (v1.8.2): every IPC
+    // message of Steam goes through here, and the three steps below used to each parse it.
+    using ParsedCall = std::optional<IPCMessages::IPCInterfaceCall>;
+
+    static ParsedCall ParseInterfaceCall(IPCMessages::IPCRequest& request)
+    {
+        if (!request.ok() || request.command() != EIPCCommand::InterfaceCall) return std::nullopt;
+        IPCMessages::IPCInterfaceCall call{request.body()};
+        if (!call.ok()) return std::nullopt;
+        return call;
+    }
+
+    static IPCDispatch ResolveDispatch(void* pServer, HSteamPipe hSteamPipe, const ParsedCall& call)
     {
         IPCDispatch dispatch{};
-        dispatch.pipe = GetPipe(pServer, hSteamPipe);
-        if (!dispatch.pipe) return dispatch;
-
         // We only care about InterfaceCall messages
-        IPCMessages::IPCRequest request{pRead};
-        if (!request.ok()) return dispatch;
-        if (request.command() != EIPCCommand::InterfaceCall) return dispatch;
+        if (!call) return dispatch;
+
+        // Handler lookup first: it is a table scan, while the pipe and the AppID below are
+        // calls into steamclient, and almost every message has no handler.
+        ResolvedHandler* handler = FindHandler(call->interfaceID(), call->funcHash());
+        if (!handler) return dispatch;
+
+        CPipeClient* pipe = GetPipe(pServer, hSteamPipe);
+        if (!pipe) return dispatch;
 
         // Ignore calls when appId is not resolved or not in Lua config
         if (!LuaConfig::HasDepot(Hooks_Misc::ResolveAppId())) return dispatch;
 
-        // Parse out the interface call header to find the handler
-        IPCMessages::IPCInterfaceCall call{request.body()};
-        if (!call.ok()) return dispatch;
-
-        // Lookup handler by interface ID + method hash
-        dispatch.handler = FindHandler(call.interfaceID(), call.funcHash());
-        if (!dispatch.handler) return dispatch;
-
+        dispatch.pipe = pipe;
+        dispatch.handler = handler;
         LOG_IPC_TRACE("Resolved IPC handler: {}", dispatch.DebugString());
         return dispatch;
     }
 
-    static void HandleHandshake(void* pServer, HSteamPipe hSteamPipe,CUtlBuffer* pRead)
+    static void HandleHandshake(void* pServer, HSteamPipe hSteamPipe, IPCMessages::IPCRequest& request)
     {
-        IPCMessages::IPCRequest request{pRead};
         if (!request.ok()|| request.command() != EIPCCommand::Handshake) return;
         IPCMessages::IPCHandshakeReq handshake{request.body()};
         if(!handshake.ok()) return;
@@ -108,24 +116,24 @@ namespace {
 
     // Detect the first SteamNetworkingSockets call (interface 46) so GetAppID can
     // flip to 480 for P2P games. Skipped once already seen or when not in onlinefix.
-    static void DetectNetworkingSockets(CUtlBuffer* pRead) {
+    static void DetectNetworkingSockets(const ParsedCall& call) {
+        if (!call) return;
         if (!Hooks_Misc::IsOnlineFixActive() || Hooks_Misc::ShouldReportOnlineFixAppId()) return;
-        IPCMessages::IPCRequest request{pRead};
-        if (!request.ok() || request.command() != EIPCCommand::InterfaceCall) return;
-        IPCMessages::IPCInterfaceCall call{request.body()};
-        if (!call.ok()) return;
-        if (call.interfaceID() == EIPCInterface::IClientNetworkingSocketsSerialized)
+        if (call->interfaceID() == EIPCInterface::IClientNetworkingSocketsSerialized)
             Hooks_Misc::NotifyNetworkingSocketsUsed();
     }
 
     HOOK_FUNC(IPCProcessMessage, bool,void* pServer, HSteamPipe hSteamPipe,
               CUtlBuffer* pRead, CUtlBuffer* pWrite)
     {
-        // handle handshake messages
-        HandleHandshake(pServer, hSteamPipe, pRead);
-        DetectNetworkingSockets(pRead);
+        IPCMessages::IPCRequest request{pRead};
+        const ParsedCall call = ParseInterfaceCall(request);
 
-        IPCDispatch dispatch = ResolveDispatch(pServer, hSteamPipe, pRead);
+        // handle handshake messages
+        HandleHandshake(pServer, hSteamPipe, request);
+        DetectNetworkingSockets(call);
+
+        IPCDispatch dispatch = ResolveDispatch(pServer, hSteamPipe, call);
         // If we didn't find a handler for this message, just pass through to the original function.
         if (!dispatch.enabled()) {
             const bool processed = oIPCProcessMessage(pServer, hSteamPipe, pRead, pWrite);
