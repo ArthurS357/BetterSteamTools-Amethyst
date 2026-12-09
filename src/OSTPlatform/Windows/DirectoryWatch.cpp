@@ -123,14 +123,16 @@ std::vector<Change> Watch::Drain() {
 
     DWORD bytesReturned = 0;
     const BOOL finished = GetOverlappedResult(impl_->dir.get(), &impl_->overlapped, &bytesReturned, FALSE);
+    const DWORD err = finished ? ERROR_SUCCESS : GetLastError();
     if (!finished || bytesReturned == 0) {
         impl_->readPending = false;
-        // A read that completed with zero bytes is ReadDirectoryChangesW's overflow report:
-        // the burst did not fit in the buffer and every notification in it is gone. A failed
-        // read (cancelled, handle closed) is not.
-        if (finished) {
+        // A read that completed with zero bytes (NTFS) or failed with ERROR_NOTIFY_ENUM_DIR
+        // is ReadDirectoryChangesW's overflow report: the burst did not fit in the buffer and
+        // every notification in it is gone. Other failures (cancelled, handle closed) are not.
+        if (finished || err == ERROR_NOTIFY_ENUM_DIR) {
             impl_->overflowed = true;
-            OSTP_LOG_WARN("DirectoryWatch: change buffer overflowed for '{}'", impl_->directory);
+            OSTP_LOG_WARN("DirectoryWatch: change buffer overflowed for '{}' (error={})",
+                          impl_->directory, err);
         }
         return changes;
     }

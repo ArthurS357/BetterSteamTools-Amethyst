@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 
 namespace OSTPlatform::Http::Logic {
 
@@ -14,6 +15,14 @@ namespace OSTPlatform::Http::Logic {
     // them and would hold the caller (a Lua script, with g_luaMutex released but its thread
     // parked) forever.
     inline constexpr std::chrono::seconds kTotalReadBudget{30};
+
+    // Callers that request a longer per-read timeout (e.g. ManifestCache's 60 s cold-origin
+    // fetch up to 64 MB) get at least that much total read time; everyone else stays at 30 s.
+    [[nodiscard]] constexpr std::chrono::milliseconds TotalReadBudget(std::uint32_t timeoutRecvMs) noexcept {
+        const auto floorBudget = std::chrono::duration_cast<std::chrono::milliseconds>(kTotalReadBudget);
+        const std::chrono::milliseconds recv{timeoutRecvMs};
+        return recv > floorBudget ? recv : floorBudget;
+    }
 
     // How many bytes to ask WinHTTP for next. One past the cap on purpose: a body of exactly
     // maxBodyBytes ends cleanly, one byte more proves the body was cut. 0 = stop reading.

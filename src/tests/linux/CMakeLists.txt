@@ -74,6 +74,8 @@ set(LOGIC_TESTS
     manifest_probe_logic_test.cpp
     fnvhash_test.cpp
     http_user_agent_test.cpp
+    http_logic_test.cpp
+    lua_limits_logic_test.cpp
     # logic with a .cpp unit
     config_migration_test.cpp
     online_fix_logic_test.cpp
@@ -130,6 +132,8 @@ foreach(f IN ITEMS
         "${_tests}/ugc_logic_test.cpp"
         "${_tests}/package_reconcile_logic_test.cpp"
         "${_tests}/pattern_migrate_cli_test.cpp"
+        "${_tests}/http_logic_test.cpp"
+        "${_tests}/lua_limits_logic_test.cpp"
         "${_src}/Hook/AchievementsLogic.cpp"
         "${_src}/Hook/RichPresenceLogic.cpp"
         "${_src}/Utils/Config/CompatAliasLogic.cpp"

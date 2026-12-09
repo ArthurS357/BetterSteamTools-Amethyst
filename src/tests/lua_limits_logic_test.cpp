@@ -3,10 +3,12 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <string>
 
 using LuaLimits::IsHexKey64;
 using LuaLimits::MemoryBudget;
+using LuaLimits::StagedBudget;
 
 TEST(LuaLimitsLogic, GrowthStopsAtTheCap) {
     MemoryBudget b(100, 10);
@@ -55,4 +57,21 @@ TEST(LuaLimitsLogic, OnlySixtyFourHexDigitsAreAKey) {
     EXPECT_FALSE(IsHexKey64(std::string(63, 'a') + ' '));
     EXPECT_FALSE(IsHexKey64(std::string(63, 'a') + std::string(1, '\0')));
     EXPECT_FALSE(IsHexKey64(""));
+}
+
+TEST(LuaLimitsLogic, StagedBudgetCapsOpsAndCopiedBytesWithoutOverflow) {
+    StagedBudget byOps(2, 100);
+    EXPECT_TRUE(byOps.TryAdd(10));
+    EXPECT_TRUE(byOps.TryAdd(10));
+    EXPECT_FALSE(byOps.TryAdd(0));
+    EXPECT_EQ(byOps.ops(), 2u);
+    EXPECT_EQ(byOps.bytes(), 20u);
+
+    StagedBudget byBytes(100, 16);
+    EXPECT_TRUE(byBytes.TryAdd(10));
+    EXPECT_FALSE(byBytes.TryAdd(7));
+    EXPECT_TRUE(byBytes.TryAdd(6));
+    EXPECT_EQ(byBytes.ops(), 2u);
+    EXPECT_EQ(byBytes.bytes(), 16u);
+    EXPECT_FALSE(byBytes.TryAdd(static_cast<std::size_t>(-1)));
 }

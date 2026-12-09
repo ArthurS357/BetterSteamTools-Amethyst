@@ -30,6 +30,14 @@ extern "C" {
     struct lua_State;
 }
 
+#if defined(_MSC_VER)
+#define OST_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define OST_NOINLINE __attribute__((noinline))
+#else
+#define OST_NOINLINE
+#endif
+
 namespace LuaConfig{
     // ── Concurrency contract ─────────────────────────────────────
     // Lock order, acquire left to right and never the reverse:
@@ -100,10 +108,9 @@ namespace LuaConfig{
     static thread_local LuaClock::time_point t_deadline = LuaClock::time_point::max();
     // True while Lua runs script code (lua_pcall / luaL_loadstring); false for our own API calls.
     static thread_local bool t_inScript = false;
-    // Set when this LuaCall ran out of CPU budget or staged too many config operations:
-    // ParseFile then stops and counts the file as incomplete (a reload keeps the old version).
+    // Set when this LuaCall ran out of CPU budget or staged too many config operations/bytes:
+    // ParseFile then stops and counts the file as incomplete (discarded even on first load).
     static thread_local bool t_overBudget = false;
-    static constexpr std::size_t kMaxStagedOps = 1u << 20;
     static LuaLimits::MemoryBudget g_luaMemory{LuaLimits::kMemoryCap, LuaLimits::kHostHeadroom};
 
     // Sets this thread's deadline for the life of one LuaCall.
@@ -284,19 +291,40 @@ namespace LuaConfig{
     // global: a manifest callback on another thread may call addappid during that
     // parse, and must not have its mutation attributed to the file being parsed.
     static thread_local std::vector<std::function<void()>>* t_stagedOps = nullptr;
+    static thread_local LuaLimits::StagedBudget* t_stagedBudget = nullptr;
+
+    struct StagedScope {
+        StagedScope(std::vector<std::function<void()>>& ops, LuaLimits::StagedBudget& budget) noexcept {
+            t_stagedOps = &ops;
+            t_stagedBudget = &budget;
+        }
+        ~StagedScope() {
+            t_stagedOps = nullptr;
+            t_stagedBudget = nullptr;
+        }
+        StagedScope(const StagedScope&) = delete;
+        StagedScope& operator=(const StagedScope&) = delete;
+    };
+
+    // Reserves one staged slot and its copied string bytes before constructing C++ strings
+    // so a luaL_error cannot longjmp across live heap allocations.
+    static bool TryReserveStagedOp(std::size_t payloadBytes) noexcept {
+        if (!t_stagedOps || !t_stagedBudget) return true;
+        if (t_overBudget || !t_stagedBudget->TryAdd(payloadBytes)) {
+            t_overBudget = true;
+            return false;
+        }
+        return true;
+    }
 
     // Applies a config mutation now, or defers it to the commit of the file this
     // thread is parsing. Scripts cannot read config back, so deferring is invisible
     // to them. `op` runs under exclusive g_stateMutex and must not raise Lua errors.
+    // Callers during ParseFile must reserve via TryReserveStagedOp first.
     template <class Op>
     static void ApplyConfigOp(Op op) {
         if (t_stagedOps) {
-            // The staged list lives outside LimitedAlloc: bound it, or addappid in a loop
-            // would grow the host heap for the whole CPU budget.
-            if (t_stagedOps->size() >= kMaxStagedOps)
-                t_overBudget = true;
-            else
-                t_stagedOps->emplace_back(std::move(op));
+            t_stagedOps->emplace_back(std::move(op));
             return;
         }
         std::unique_lock lock(g_stateMutex);
@@ -532,6 +560,95 @@ namespace LuaConfig{
     }
 
     // ── Lua: addappid / addtoken / setManifestid ────────
+    // C++ objects with destructors (std::string, std::vector, std::function, locks) must
+    // stay out of lua_CFunction frames that call luaL_error (longjmp): under MSVC /O2 + /EHsc,
+    // tail-merging return luaL_error(...) can land inside an active EH state and invoke
+    // destructors on uninitialized stack memory. Each Stage*/Write* helper below is NOINLINE
+    // and never touches Lua.
+    OST_NOINLINE static void StageAddAppId(AppId_t depotId, std::string_view keyView) {
+        std::string key(keyView);
+        ApplyConfigOp([depotId, key = std::move(key)] {
+            // Non-empty keys have priority over existing empty keys.
+            if (!key.empty() || !DepotKeySet.count(depotId)) {
+                DepotKeySet[depotId] = key;
+            }
+
+            if (!g_currentFile.empty()) {
+                if (g_fileDepots[g_currentFile].insert(depotId).second) {
+                    if (++g_depotRefCount[depotId] == 1)
+                        g_pendingAdditions.push_back(depotId);
+
+                    // Update the appId's purchase time with the current file's mtime,
+                    // keeping the maximum across every contributing file.
+                    auto mtIt = g_fileMtime.find(g_currentFile);
+                    if (mtIt != g_fileMtime.end()) {
+                        uint32_t mt = mtIt->second;
+                        auto& slot = g_purchaseTime[depotId];
+                        if (mt > slot) slot = mt;
+                    }
+                }
+            }
+        });
+    }
+
+    OST_NOINLINE static void StageAddToken(AppId_t appId, uint64_t parsedToken) {
+        ApplyConfigOp([appId, parsedToken] { AccessTokenSet[appId] = parsedToken; });
+    }
+
+    OST_NOINLINE static void StageLegacyCdKey(AppId_t appId, std::string_view keyView) {
+        std::string cdKey(keyView);
+        ApplyConfigOp([appId, cdKey = std::move(cdKey)] { LegacyCDKeySet[appId] = cdKey; });
+    }
+
+    OST_NOINLINE static void StageAddProcess(AppId_t appId, std::string_view nameView) {
+        std::string name(nameView);
+        for (char& ch : name)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        ApplyConfigOp([name = std::move(name), appId] {
+            ProcessNameAppIdMap[name] = appId;
+        });
+    }
+
+    OST_NOINLINE static void StageForceDenuvo(AppId_t appId) {
+        ApplyConfigOp([appId] { ForcedDenuvoSet.insert(appId); });
+    }
+
+    OST_NOINLINE static void StageEticketUrl(std::string_view urlView) {
+        std::string url(urlView);
+        ApplyConfigOp([url = std::move(url)] { EticketUrl = url; });
+    }
+
+    OST_NOINLINE static void StageManifestId(uint64_t depotId, uint64_t gid) {
+        ApplyConfigOp([depotId, override = ManifestOverride{ gid, 0 }] {
+            if (!g_currentFile.empty()) {
+                g_fileManifestOverrides[g_currentFile][depotId] = override;
+                RebuildManifestOverride(depotId);
+            } else {
+                SetActiveManifestOverride(depotId, override);
+            }
+        });
+    }
+
+    OST_NOINLINE static void StageSetStat(AppId_t appId, uint64_t steamId) {
+        ApplyConfigOp([appId, steamId] { StatSteamIdSet[appId] = steamId; });
+    }
+
+    OST_NOINLINE static bool WriteTicketHex(AppId_t appId, std::string_view hex, bool encrypted) {
+        std::vector<uint8_t> binary;
+        binary.reserve((hex.size() + 1) / 2);
+        for (size_t i = 0; i < hex.size(); i += 2) {
+            char byteStr[3] = {
+                hex[i],
+                i + 1 < hex.size() ? hex[i + 1] : '0',
+                '\0'
+            };
+            binary.push_back(ParseHexByte(byteStr));
+        }
+        return encrypted
+            ? AppTicket::WriteEncryptedTicket(appId, binary)
+            : AppTicket::WriteAppOwnershipTicket(appId, binary);
+    }
+
     static int lua_addappid(lua_State* L) {
         // addappid(integer, integer, string)
         int argc = lua_gettop(L);
@@ -550,7 +667,7 @@ namespace LuaConfig{
             return luaL_error(L, "addappid: the id is out of range (0..4294967295)");
         AppId_t DepotId = (uint32_t)value;
         // Read the optional third argument as a key.
-        std::string Key = "";
+        std::string_view keyView;
         if (argc > 2) {
             if (!lua_isstring(L, 3))
                 return luaL_error(L, "addappid: the key (argument 3) must be a string");
@@ -560,35 +677,14 @@ namespace LuaConfig{
             // that fails is dropped, never stored: the depot is still added, without it. The
             // key itself is never logged.
             if (LuaLimits::IsHexKey64(std::string_view(key, keyLen))) {
-                Key = std::string(key, keyLen);
+                keyView = std::string_view(key, keyLen);
             } else if (keyLen != 0) {
                 LOG_WARN("addappid({}): key ignored, it is not 64 hex digits", DepotId);
             }
         }
-        // Every error path is above: no luaL_error (longjmp) past this point.
-        ApplyConfigOp([DepotId, Key = std::move(Key)] {
-            // Non-empty keys have priority over existing empty keys.
-            if (!Key.empty() || !DepotKeySet.count(DepotId)) {
-                DepotKeySet[DepotId] = Key;
-            }
-
-            if (!g_currentFile.empty()) {
-                if (g_fileDepots[g_currentFile].insert(DepotId).second) {
-                    if (++g_depotRefCount[DepotId] == 1)
-                        g_pendingAdditions.push_back(DepotId);
-
-                    // Update the appId's purchase time with the current file's mtime,
-                    // keeping the maximum across every contributing file.
-                    auto mtIt = g_fileMtime.find(g_currentFile);
-                    if (mtIt != g_fileMtime.end()) {
-                        uint32_t mt = mtIt->second;
-                        auto& slot = g_purchaseTime[DepotId];
-                        if (mt > slot) slot = mt;
-                    }
-                }
-            }
-        });
-
+        if (!TryReserveStagedOp(keyView.size()))
+            return luaL_error(L, "addappid: script exceeded its staged config budget");
+        StageAddAppId(DepotId, keyView);
         return 0;
     }
 
@@ -618,7 +714,9 @@ namespace LuaConfig{
             if (!ParseUInt64Decimal(token, &parsedToken)) {
                 return luaL_error(L, "addtoken: the token must be a decimal uint64");
             }
-            ApplyConfigOp([AppId, parsedToken] { AccessTokenSet[AppId] = parsedToken; });
+            if (!TryReserveStagedOp(0))
+                return luaL_error(L, "addtoken: script exceeded its staged config budget");
+            StageAddToken(AppId, parsedToken);
         }
 
         return 0;
@@ -641,7 +739,11 @@ namespace LuaConfig{
         // Read the second argument as the CD key, stored verbatim.
         if (!lua_isstring(L, 2))
             return luaL_error(L, "setlegacycdkey: the key (argument 2) must be a string");
-        ApplyConfigOp([AppId, cdKey = std::string(lua_tostring(L, 2))] { LegacyCDKeySet[AppId] = cdKey; });
+        size_t keyLen = 0;
+        const char* rawKey = lua_tolstring(L, 2, &keyLen);
+        if (!TryReserveStagedOp(keyLen))
+            return luaL_error(L, "setlegacycdkey: script exceeded its staged config budget");
+        StageLegacyCdKey(AppId, std::string_view(rawKey, keyLen));
         return 0;
     }
 
@@ -655,12 +757,11 @@ namespace LuaConfig{
         lua_Integer value = lua_tointeger(L, 1);
         if (value <= 0 || value > static_cast<lua_Integer>(UINT32_MAX))
             return luaL_error(L, "addprocess: appid out of range");
-        std::string name(lua_tostring(L, 2));
-        for (char& ch : name)
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        ApplyConfigOp([name = std::move(name), value] {
-            ProcessNameAppIdMap[name] = static_cast<AppId_t>(value);
-        });
+        size_t nameLen = 0;
+        const char* rawName = lua_tolstring(L, 2, &nameLen);
+        if (!TryReserveStagedOp(nameLen))
+            return luaL_error(L, "addprocess: script exceeded its staged config budget");
+        StageAddProcess(static_cast<AppId_t>(value), std::string_view(rawName, nameLen));
         return 0;
     }
 
@@ -671,7 +772,9 @@ namespace LuaConfig{
         lua_Integer value = lua_tointeger(L, 1);
         if (value <= 0 || value > static_cast<lua_Integer>(UINT32_MAX))
             return luaL_error(L, "forcedenuvo: appid out of range");
-        ApplyConfigOp([value] { ForcedDenuvoSet.insert(static_cast<AppId_t>(value)); });
+        if (!TryReserveStagedOp(0))
+            return luaL_error(L, "forcedenuvo: script exceeded its staged config budget");
+        StageForceDenuvo(static_cast<AppId_t>(value));
         return 0;
     }
 
@@ -681,7 +784,11 @@ namespace LuaConfig{
         // strict Denuvo titles. Set to "" (or omit the call) to disable.
         if (lua_gettop(L) < 1 || !lua_isstring(L, 1))
             return luaL_error(L, "seteticketurl requires (url: string)");
-        ApplyConfigOp([url = std::string(lua_tostring(L, 1))] { EticketUrl = url; });
+        size_t urlLen = 0;
+        const char* rawUrl = lua_tolstring(L, 1, &urlLen);
+        if (!TryReserveStagedOp(urlLen))
+            return luaL_error(L, "seteticketurl: script exceeded its staged config budget");
+        StageEticketUrl(std::string_view(rawUrl, urlLen));
         return 0;
     }
 
@@ -708,15 +815,10 @@ namespace LuaConfig{
         uint64_t gid = 0;
         if (!ParseUInt64Decimal(gidStr, &gid))
             return luaL_error(L, "setManifestid: gid must be all digits");
+        if (!TryReserveStagedOp(0))
+            return luaL_error(L, "setManifestid: script exceeded its staged config budget");
 
-        ApplyConfigOp([depotId, override = ManifestOverride{ gid, 0 }] {
-            if (!g_currentFile.empty()) {
-                g_fileManifestOverrides[g_currentFile][depotId] = override;
-                RebuildManifestOverride(depotId);
-            } else {
-                SetActiveManifestOverride(depotId, override);
-            }
-        });
+        StageManifestId(depotId, gid);
         return 0;
     }
 
@@ -735,21 +837,9 @@ namespace LuaConfig{
             return luaL_error(L, "setAppTicket: appId out of range");
         AppId_t appId = static_cast<uint32_t>(val);
 
-        size_t hexLen;
+        size_t hexLen = 0;
         const char* hex = lua_tolstring(L, 2, &hexLen);
-
-        std::vector<uint8_t> binary;
-        binary.reserve((hexLen + 1) / 2);
-        for (size_t i = 0; i < hexLen; i += 2) {
-            char byteStr[3] = {
-                hex[i],
-                i + 1 < hexLen ? hex[i + 1] : '0',
-                '\0'
-            };
-            binary.push_back(ParseHexByte(byteStr));
-        }
-
-        if (!AppTicket::WriteAppOwnershipTicket(appId, binary))
+        if (!WriteTicketHex(appId, std::string_view(hex, hexLen), false))
             return luaL_error(L, "setAppTicket: failed to write credential store");
 
         return 0;
@@ -769,27 +859,14 @@ namespace LuaConfig{
             return luaL_error(L, "setETicket: appId out of range");
         AppId_t appId = static_cast<uint32_t>(val);
 
-        size_t hexLen;
+        size_t hexLen = 0;
         const char* hex = lua_tolstring(L, 2, &hexLen);
-
-        std::vector<uint8_t> binary;
-        binary.reserve((hexLen + 1) / 2);
-        for (size_t i = 0; i < hexLen; i += 2) {
-            char byteStr[3] = {
-                hex[i],
-                i + 1 < hexLen ? hex[i + 1] : '0',
-                '\0'
-            };
-            binary.push_back(ParseHexByte(byteStr));
-        }
-
-        if (!AppTicket::WriteEncryptedTicket(appId, binary))
+        if (!WriteTicketHex(appId, std::string_view(hex, hexLen), true))
             return luaL_error(L, "setETicket: failed to write credential store");
 
         return 0;
     }
 
-    
     // ── Lua: setStat ────────────────────────────────────────────
     static int lua_setStat(lua_State* L) {
         // setStat(appid, "steamid")
@@ -810,8 +887,10 @@ namespace LuaConfig{
         uint64_t steamId = 0;
         if (!ParseUInt64Decimal(sidStr, &steamId))
             return luaL_error(L, "setStat: steamId must be all digits");
+        if (!TryReserveStagedOp(0))
+            return luaL_error(L, "setStat: script exceeded its staged config budget");
 
-        ApplyConfigOp([appId, steamId] { StatSteamIdSet[appId] = steamId; });
+        StageSetStat(appId, steamId);
         return 0;
     }
 
@@ -921,7 +1000,10 @@ namespace LuaConfig{
         // The base library still reads files and loads bytecode, which can corrupt memory.
         // collectgarbage (v1.8.2): "stop" would switch the collector off for every script
         // and for the engine, and the memory cap relies on it running.
-        for (const char* name : {"dofile", "loadfile", "load", "collectgarbage"}) {
+        // xpcall (v1.8.2): Lua calls L->errfunc inside luaG_errormsg before luaD_pcall
+        // restores L->allowhook (left 0 by luaD_hook around ScriptBudgetHook), so an
+        // xpcall message handler runs with hooks off and escapes the CPU budget (pcall stays).
+        for (const char* name : {"dofile", "loadfile", "load", "collectgarbage", "xpcall"}) {
             lua_pushnil(g_lua_state);
             lua_setglobal(g_lua_state, name);
         }
@@ -1356,12 +1438,14 @@ namespace LuaConfig{
         // Neither lock is held across HTTP: lua_pcall may block in http_get/http_post
         // (which release g_luaMutex), and g_stateMutex is not taken until the commit.
         std::vector<std::function<void()>> stagedOps;
+        LuaLimits::StagedBudget stagedBudget;
         bool incomplete = false;
+        bool overBudget = false;
         {
             LuaCall call;
             lua_State* L = call.get();
 
-            t_stagedOps = &stagedOps;
+            StagedScope stagedScope(stagedOps, stagedBudget);
             std::string chunk, line;
             // Only manifest.lua runs with the _ENV that holds http_get/http_post (v1.8.1). Each
             // parse gets a fresh one, kept alive by a registry ref until AdoptManifestEnv.
@@ -1444,16 +1528,22 @@ namespace LuaConfig{
                 }
                 runChunk(rc);   // a syntax error leaves `chunk` set: the file counts as incomplete
             }
-            t_stagedOps = nullptr;
             lua_settop(L, 0);
 
             // Zero lines counts: truncating is the first step of a non-atomic save.
-            incomplete = lineNo == 0 || !chunk.empty() || heldFailed || file.bad() || t_overBudget;
+            overBudget = t_overBudget;
+            incomplete = lineNo == 0 || !chunk.empty() || heldFailed || file.bad() || overBudget;
             if (incomplete) {
                 LOG_WARN("{}: empty, ends mid-statement, failed after a top-level local, or over its budget", OSTPlatform::Encoding::PathToUtf8(path.filename()));
             }
-            if (isManifest)
-                AdoptManifestEnv(L, newEnvRef, filePath, !incomplete && !chunkFailed);
+            if (isManifest) {
+                if (overBudget) {
+                    luaL_unref(L, LUA_REGISTRYINDEX, newEnvRef);
+                    LOG_WARN("manifest.lua: over budget, discarding new env");
+                } else {
+                    AdoptManifestEnv(L, newEnvRef, filePath, !incomplete && !chunkFailed);
+                }
+            }
 
             // Check for manifest code functions after parsing. Each flag is stored
             // once (not reset to false first) so a concurrent HasManifestCodeFunc*()
@@ -1489,9 +1579,10 @@ namespace LuaConfig{
         bool keptPrevious = false;
         {
             std::unique_lock lock(g_stateMutex);
-            keptPrevious = incomplete && (g_fileDepots.contains(filePath) ||
-                                          g_fileManifestOverrides.contains(filePath));
-            if (!keptPrevious) {
+            const bool hadPrevious = g_fileDepots.contains(filePath) ||
+                                     g_fileManifestOverrides.contains(filePath);
+            keptPrevious = incomplete && hadPrevious;
+            if (!keptPrevious && !overBudget) {
                 stats = UnloadFileLocked(filePath);
                 g_fileParseSequence[filePath] = ++g_nextFileParseSequence;
                 g_fileMtime[filePath] = mtime;
@@ -1506,6 +1597,8 @@ namespace LuaConfig{
         LogUnload(filePath, stats);
         if (keptPrevious) {
             LOG_WARN("{}: keeping the previously loaded version", OSTPlatform::Encoding::PathToUtf8(path.filename()));
+        } else if (overBudget) {
+            LOG_WARN("{}: over its budget, discarding", OSTPlatform::Encoding::PathToUtf8(path.filename()));
         }
     }
 
@@ -1622,3 +1715,4 @@ namespace LuaConfig{
     }
 
 }
+#undef OST_NOINLINE

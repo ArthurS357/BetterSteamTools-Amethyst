@@ -39,3 +39,10 @@ TEST(HttpLogic, TheReadBudgetIsThirtySeconds) {
     EXPECT_TRUE(DeadlinePassed(t0, t0 + 31s));
     EXPECT_TRUE(DeadlinePassed(t0, t0 + 2s, 1s));
 }
+
+TEST(HttpLogic, TotalReadBudgetFloorsAtThirtySecondsAndHonorsLargerRecvTimeout) {
+    EXPECT_EQ(TotalReadBudget(0), 30s);
+    EXPECT_EQ(TotalReadBudget(10000), 30s);
+    EXPECT_EQ(TotalReadBudget(30000), 30s);
+    EXPECT_EQ(TotalReadBudget(60000), 60s);
+}

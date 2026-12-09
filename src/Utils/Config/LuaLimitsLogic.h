@@ -48,6 +48,35 @@ namespace LuaLimits {
         std::size_t used_ = 0;
     };
 
+    // Bounds for operations staged by a single ParseFile run (outside LimitedAlloc).
+    inline constexpr std::size_t kMaxStagedOps = std::size_t{1} << 20;
+    inline constexpr std::size_t kMaxStagedBytes = std::size_t{16} << 20;
+
+    // Tracks count and copied string bytes staged during one ParseFile run.
+    class StagedBudget {
+    public:
+        constexpr StagedBudget(std::size_t maxOps = kMaxStagedOps,
+                               std::size_t maxBytes = kMaxStagedBytes) noexcept
+            : maxOps_(maxOps), maxBytes_(maxBytes) {}
+
+        [[nodiscard]] constexpr bool TryAdd(std::size_t payloadBytes) noexcept {
+            if (ops_ >= maxOps_) return false;
+            if (payloadBytes > maxBytes_ || bytes_ > maxBytes_ - payloadBytes) return false;
+            ++ops_;
+            bytes_ += payloadBytes;
+            return true;
+        }
+
+        [[nodiscard]] constexpr std::size_t ops() const noexcept { return ops_; }
+        [[nodiscard]] constexpr std::size_t bytes() const noexcept { return bytes_; }
+
+    private:
+        std::size_t maxOps_;
+        std::size_t maxBytes_;
+        std::size_t ops_ = 0;
+        std::size_t bytes_ = 0;
+    };
+
     // A depot key as addappid takes it: exactly 64 hex digits. Anything else would reach
     // GetDecryptionKey, which turns a bad digit into a zero byte without a word.
     [[nodiscard]] constexpr bool IsHexKey64(std::string_view s) noexcept {

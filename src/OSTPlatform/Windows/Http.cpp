@@ -183,15 +183,16 @@ Result Execute(const wchar_t* method,
         }
 
         // Any way to stop before the body is whole (it outgrew maxBodyBytes, the read took
-        // longer than kTotalReadBudget, or a read failed) leaves ok false (v1.8.2): a cut
-        // body must not pass for a complete one.
+        // longer than TotalReadBudget(timeoutRecv), or a read failed) leaves ok false (v1.8.2):
+        // a cut body must not pass for a complete one.
         bool truncated = false;
+        const auto readBudget = Logic::TotalReadBudget(timeoutRecv);
         const auto readStart = std::chrono::steady_clock::now();
         DWORD avail = 0;
         while (true) {
-            if (Logic::DeadlinePassed(readStart, std::chrono::steady_clock::now())) {
-                OSTP_LOG_WARN("{} - reading the body took more than {}s, giving up",
-                              url ? url : "", Logic::kTotalReadBudget.count());
+            if (Logic::DeadlinePassed(readStart, std::chrono::steady_clock::now(), readBudget)) {
+                OSTP_LOG_WARN("{} - reading the body took more than {}ms, giving up",
+                              url ? url : "", readBudget.count());
                 truncated = true;
                 break;
             }

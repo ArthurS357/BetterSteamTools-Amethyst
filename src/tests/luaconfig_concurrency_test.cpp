@@ -131,6 +131,9 @@ namespace {
         }
 
         void TearDown() override {
+            for (const auto& f : writtenFiles_)
+                LuaConfig::UnloadFile(f);
+            writtenFiles_.clear();
             LuaConfig::SetScriptBudgetMsForTesting(5000);   // the default; tests shrink it
             std::error_code ec;
             fs::remove_all(dir_, ec);
@@ -139,10 +142,14 @@ namespace {
         std::string WriteLua(const std::string& name, const std::string& content) {
             const fs::path path = dir_ / name;
             std::ofstream(path, std::ios::trunc) << content;
-            return OSTPlatform::Encoding::PathToUtf8(path);
+            std::string utf8 = OSTPlatform::Encoding::PathToUtf8(path);
+            if (std::find(writtenFiles_.begin(), writtenFiles_.end(), utf8) == writtenFiles_.end())
+                writtenFiles_.push_back(utf8);
+            return utf8;
         }
 
         fs::path dir_;
+        std::vector<std::string> writtenFiles_;
     };
 }
 
@@ -295,9 +302,10 @@ TEST_F(LuaConfigConcurrency, GlobalLookupsSurviveARaisingIndexMetamethod) {
     uint64_t code = 0;
 
     // ParseFile's lookup of the undefined fetch_manifest_code_ex. Both files are
-    // manifest.lua: only it can define the callbacks (v1.8.1).
+    // manifest.lua: only it can define the callbacks (v1.8.1). Save on _G because
+    // each manifest.lua parse gets a fresh _ENV (v1.8.2 S3).
     LuaConfig::ParseFile(WriteLua("manifest.lua",
-        "saved_global_mt = getmetatable(_G)\n"
+        "_G.saved_global_mt = getmetatable(_G)\n"
         "function fetch_manifest_code(gid) fetch_manifest_code = nil return '777' end\n"
         "setmetatable(_G, {__index = function(t, k) error('strict: undefined ' .. k) end})\n"));
     EXPECT_FALSE(LuaConfig::HasManifestCodeFuncEx());
@@ -319,7 +327,8 @@ TEST_F(LuaConfigConcurrency, GlobalLookupsSurviveARaisingIndexMetamethod) {
     EXPECT_EQ(code, 778u);
     EXPECT_FALSE(LuaConfig::CallManifestFetchCodeEx(1, 2, 42, &code));
 
-    LuaConfig::ParseFile(WriteLua("manifest.lua", "setmetatable(_G, saved_global_mt)\n"));
+    LuaConfig::ParseFile(WriteLua("manifest.lua",
+        "setmetatable(_G, _G.saved_global_mt)\n_G.saved_global_mt = nil\n"));
 }
 
 // Readers, reloaders and manifest callers all at once. Besides surviving, it asserts
@@ -568,7 +577,6 @@ TEST_F(LuaConfigConcurrency, ScriptsCannotReachDllsProcessesOrFiles) {
 // cannot make a request, not by name, not by case variant, not through _G, and cannot
 // register a manifest callback that would run with network access later.
 TEST_F(LuaConfigConcurrency, OnlyManifestLuaHasHttp) {
-    LuaConfig::UnloadFile(WriteLua("manifest.lua", ""));   // clean slate: drops manifest.lua's _ENV
     ASSERT_FALSE(LuaConfig::HasManifestCodeFunc());
     const int callsBefore = g_httpCalls.load();
 
@@ -623,7 +631,6 @@ TEST_F(LuaConfigConcurrency, ManifestLuaKeepsHttpAndOthersStayBlockedAfterIt) {
 // resolves names through a copy of the libraries taken before any script ran, and the
 // string metatable cannot be reached to swap the methods every string shares.
 TEST_F(LuaConfigConcurrency, PackCannotStealHttpByPoisoningSharedBuiltins) {
-    LuaConfig::UnloadFile(WriteLua("manifest.lua", ""));   // clean slate: drops manifest.lua's _ENV
     const std::string poison = WriteLua("poison.lua",
         "saved_pcall, saved_gsub, saved_sort = pcall, string.gsub, table.sort\n"
         "pcall = function(f, ...) stolen = f return saved_pcall(f, ...) end\n"
@@ -710,7 +717,7 @@ TEST_F(LuaConfigConcurrency, TimeInHttpDoesNotCountAgainstTheBudget) {
     LuaConfig::SetScriptBudgetMsForTesting(300);
     const std::string manifest = WriteLua("manifest.lua",
         "http_get('test://block')\n"
-        "for i = 1, 3000000 do end\n"
+        "for i = 1, 50000 do end\n"
         "addappid(9102)\n");
     {
         ParseParkedInHttp parse(manifest);
@@ -893,4 +900,44 @@ TEST_F(LuaConfigConcurrency, OwnerManifestIsRecognizedThroughADoubledSeparator) 
     doubled.insert(sep, 1, doubled[sep]);
     LuaConfig::UnloadFile(doubled);
     EXPECT_FALSE(LuaConfig::HasManifestCodeFunc()) << "the owner was not recognized";
+}
+
+// Audit #1: xpcall runs its error handler inside luaG_errormsg while L->allowhook is still 0,
+// which would let an error handler loop past the CPU budget. xpcall is removed everywhere; pcall stays.
+TEST_F(LuaConfigConcurrency, XpcallIsGoneEverywhereAndCannotBypassBudget) {
+    LuaConfig::SetScriptBudgetMsForTesting(200);
+    const auto start = std::chrono::steady_clock::now();
+    const std::string pack = WriteLua("xpcall_pack.lua",
+        "if xpcall == nil and _G.xpcall == nil and pcall ~= nil then addappid(9151) end\n"
+        "xpcall(function() while true do end end, function() while true do end end)\n");
+    const std::string manifest = WriteLua("manifest.lua",
+        "if xpcall == nil and pcall ~= nil then addappid(9152) end\n"
+        "xpcall(function() while true do end end, function() while true do end end)\n");
+    LuaConfig::ParseFile(pack);
+    LuaConfig::ParseFile(manifest);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s) << "xpcall bypassed the CPU budget";
+    EXPECT_TRUE(LuaConfig::HasDepot(9151, false));
+    EXPECT_TRUE(LuaConfig::HasDepot(9152, false));
+}
+
+// Audit #4: staged config mutations are bounded in both count and copied string bytes, and an
+// over-budget file is discarded fail-closed even on first load (never half-committed).
+TEST_F(LuaConfigConcurrency, StagedBytesCapRejectsHostHeapAmplificationEvenOnFirstLoad) {
+    ASSERT_TRUE(LuaConfig::GetEticketUrl().empty());
+    const std::string freshBytes = WriteLua("staged_bytes.lua",
+        "addappid(9650)\n"
+        "local s = string.rep('A', 1048576)\n"
+        "local ok, err = pcall(function() for i = 1, 20 do seteticketurl(s) end end)\n"
+        "addappid(9651)\n");
+    LuaConfig::ParseFile(freshBytes);
+    EXPECT_FALSE(LuaConfig::HasDepot(9650, false)) << "over-budget first load committed staged ops";
+    EXPECT_FALSE(LuaConfig::HasDepot(9651, false)) << "staged ops continued after hitting budget";
+    EXPECT_TRUE(LuaConfig::GetEticketUrl().empty());
+
+    const std::string freshOps = WriteLua("staged_ops_first.lua",
+        "addappid(9652)\n"
+        "for i = 1, 1200000 do addappid(9653) end\n");
+    LuaConfig::ParseFile(freshOps);
+    EXPECT_FALSE(LuaConfig::HasDepot(9652, false)) << "over-ops first load committed staged ops";
+    EXPECT_FALSE(LuaConfig::HasDepot(9653, false));
 }

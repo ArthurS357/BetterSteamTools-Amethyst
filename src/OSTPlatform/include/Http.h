@@ -27,7 +27,7 @@ namespace OSTPlatform::Http {
         uint32_t status = 0;
         // True once WinHTTP produced a response and its body was read whole; callers must
         // still check status for 2xx. False when the body outgrew maxBodyBytes or took more
-        // than 30 s to arrive (body then holds what was read, status the server's).
+        // than max(30 s, timeoutRecv) to arrive (body holds what was read, status the server's).
         bool ok = false;
     };
 

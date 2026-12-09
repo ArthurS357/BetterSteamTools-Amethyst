@@ -163,7 +163,15 @@ void WatcherThread() {
 
         MergeChanges(accumulated, order, ToFileChanges(g_watchDirs[idx], watch->Drain()));
         if (watch->TakeOverflow()) overflowed = true;
-        watch->IssueRead();
+        if (!watch->IssueRead()) {
+            LOG_PACKAGE_WARN("Lua watcher: IssueRead failed for '{}', reopening watch", g_watchDirs[idx]);
+            overflowed = true;
+            if (!watch->Open(g_watchDirs[idx], 65536) || !watch->IssueRead()) {
+                LOG_PACKAGE_WARN("Lua watcher: failed to re-arm watch for '{}', disabling watch", g_watchDirs[idx]);
+                watch->Cancel();
+                watchPtrs[idx] = nullptr;
+            }
+        }
     };
 
     while (g_running) {
@@ -171,6 +179,13 @@ void WatcherThread() {
 
         if (!g_running) break;
         if (waitResult.status == OSTPlatform::DirectoryWatch::WaitStatus::Timeout) continue;
+        if (waitResult.status == OSTPlatform::DirectoryWatch::WaitStatus::Failed) {
+            if (std::none_of(watchPtrs.begin(), watchPtrs.end(), [](const auto* w) { return w && w->IsOpen(); })) {
+                LOG_PACKAGE_WARN("Lua watcher: all directory watches closed, stopping watcher thread");
+                break;
+            }
+            continue;
+        }
         if (waitResult.status != OSTPlatform::DirectoryWatch::WaitStatus::Signaled ||
             waitResult.index >= numDirs) {
             continue;
