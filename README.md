@@ -41,7 +41,7 @@
 
 AmethystTool is a privacy-hardened fork of OpenSteamTools. Behavioural differences from upstream:
 
-- **Self-update is disabled and compiled out.** Upstream downloaded a replacement DLL on startup and overwrote itself in place, verifying integrity only against a hash served by the same channel — so whoever controlled a mirror controlled the code that ran on your machine (a remote-code-execution vector), and the fork stayed tethered to upstream infrastructure. The Amethyst build removes this path entirely; the `[update] enabled` key is still parsed for config compatibility but has no effect. (Rebuild with `OST_ENABLE_AUTOUPDATE` defined to restore the old behaviour.)
+- **There is no self-update.** Upstream downloaded a replacement DLL on startup and overwrote itself in place, verifying integrity only against a hash served by the same channel — so whoever controlled a mirror controlled the code that ran on your machine (a remote-code-execution vector), and the fork stayed tethered to upstream infrastructure. The Amethyst build removed this code in v1.8.2; an `[update]` table in `amethysttool.toml` is ignored.
 - **No foreign code by default.** `[[inject]]` and `[cloud]` are compiled out, and `.lua` files run sandboxed (no `os`, `io`, `package`, `debug`, `load`, `dofile`, `loadfile`).
 - **Telemetry is off by default.** The stats API (`https://stats.opensteamtool.com/{appid}`, which reveals which apps you launch) is opt-in: `[stats] enable_api = false` unless you turn it on.
 - **Resilient local cache.** [Pattern lookup](#steam-version-compatibility) reads a local cache under `<Steam>\amethysttool\` first and only consults the steam-monitor trackers on a cache miss (typically after a Steam update) — or, throttled to once a day, when a cached file leaves required hooks unresolved ([self-healing cache](#steam-version-compatibility)).
@@ -319,6 +319,8 @@ The C++ runtime provides two Lua helpers, **only inside `manifest.lua`** (v1.8.1
 | `http_post` | `http_post(url, body [, headers])` | `body, status_code` |
 
 `headers` is an optional table: `{["Key"]="Value", ...}`.
+
+**Limits (v1.8.2).** A script gets 5 s of CPU per call (time waiting in `http_get`/`http_post` does not count) and 128 MB of memory; a loop that never ends, even inside `pcall`, is stopped with an error. `collectgarbage` is gone. A response is cut off, and the call fails, past 256 KB or after 30 s of reading. `manifest.lua` starts from a clean environment on every reload: a function or global the previous version defined does not persist, and a reload that raises an error keeps the previous version. `addappid` stores a key only if it is exactly 64 hex digits.
 
 ### Manifest via a custom endpoint
 

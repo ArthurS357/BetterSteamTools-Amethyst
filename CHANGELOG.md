@@ -1,5 +1,38 @@
 # Changelog
 
+## [v1.8.2] - 2026-12-09
+
+Limits for what a `.lua` file can consume, a clean slate for every `manifest.lua` reload, and the dead self-update code gone. Findings from the post-v1.8.1 audit; the ones that change the engine's contract (v1.9.0) are not in this release.
+
+### Breaking
+- **Globals and functions defined by `manifest.lua` no longer persist across reloads.** Each parse of `manifest.lua` runs in a new `_ENV` that replaces the old one only if the parse finishes without an error. Before, `fetch_manifest_code`, a helper, or a counter set by version 1 of the file was still there after you removed it in version 2. A manifest that relied on state surviving a reload (a cache table, a "last gid" variable) starts empty after every edit: keep such state out of the file. A reload that raises an error still keeps the previous working version, functions and globals included.
+- **`collectgarbage` does not exist in any `.lua`.** It could stop the collector for every script (`collectgarbage("stop")`), and the memory cap below relies on the collector running. A script that calls it fails at that line.
+- **A script that uses more than 128 MB gets Lua's "not enough memory" error** (catchable with `pcall`), and **one call that runs more than 5 s of CPU is stopped with an error** (`script exceeded its CPU budget`), also inside `pcall`. Time spent waiting in `http_get` / `http_post` does not count.
+- **`addappid` stores a decryption key only if it is exactly 64 hex digits.** Before, any 64 characters passed, and a non-hex digit was decoded as a zero byte without a word. A key that fails is ignored (logged, without the key) and the depot is added without it.
+- **`http_get` / `http_post` fail when the body is larger than 256 KB** (they used to return the first 256 KB as if it were whole), or when reading it takes more than 30 s.
+
+### Security
+- **A `.lua` that never returned froze Steam** (S1). `g_luaMutex` is held while Lua runs, so `while true do end` blocked every thread that asked Lua anything. A count hook (every 10 000 VM instructions) now raises an error once a call has used its CPU budget; past the deadline it fires on every instruction, so a loop wrapped in `pcall` cannot swallow the error and keep going. Not interruptible: one long C function (`string.rep` with a huge count, a pathological pattern).
+- **A `.lua` could allocate without limit** (S7). The interpreter now uses an allocator with a 128 MB ceiling, plus 8 MB of headroom for the engine's own calls into Lua.
+- **A slow server could hold a Lua script forever** (S2). `Http::Execute` gives the body read 30 s in total; the per-call WinHTTP timeouts only bounded a single stalled read, so a server dripping a byte every few seconds never tripped them.
+- **Deleting another `manifest.lua` dropped the working one** (S10), and a second `manifest.lua` in another `[lua].paths` folder silently took over. The env now remembers its file: only that file's deletion drops it, and a second `manifest.lua` is logged.
+
+### Fixed
+- **A burst of changes in `stplug-in\` could be missed until restart** (S4). `ReadDirectoryChangesW` reports a full buffer (64 KB) as a read that completes with zero bytes, and the watcher read that as "nothing changed". It now rescans every Lua directory (`LuaConfig::ReloadDirectories`).
+- **A response body with a NUL byte reached `manifest.lua` cut at the NUL** (S6): bodies are pushed with their length.
+- **Lua errors from `addappid`, `addtoken` and `setlegacycdkey` had an empty message** (H3): they now say what was wrong with which argument.
+
+### Performance
+- **IPC (P1).** `IPCProcessMessage` parsed each request three times and called into steamclient for the pipe and the AppID before checking whether any handler exists, which is almost never. One parse; the handler table is scanned first.
+- **Pattern auto-migration (P2).** The scan jumps between occurrences of the first fixed byte with `memchr`, and the second phase of `MigrateAll` checks the anchors at the address phase 1 found instead of scanning `.text` again. Same verdicts (the tests compare both against the old code); `matches == 1` still decides uniqueness.
+
+### Dropped
+- **Self-update code (H1).** `AppUpdater` and `Mirror` had been compiled out since the fork (`OST_ENABLE_AUTOUPDATE` was never defined). Deleted, with `Config::GetUpdateEnabled`. An `[update]` table in `amethysttool.toml` is ignored, without a warning.
+
+### Tests
+- `luaconfig_concurrency_test.cpp` (+10: a loop, also inside `pcall` and in a manifest callback, is stopped; time in HTTP does not count; `collectgarbage` is gone; a memory hog hits the cap and is caught; a reload drops what the file no longer defines; a reload with an error keeps the previous manifest; deleting a non-owner `manifest.lua` keeps the env; a NUL in a body; `addappid` keys; descriptive errors). The two existing tests that used `collectgarbage()` now churn memory instead.
+- `lua_limits_logic_test.cpp` (5), `http_logic_test.cpp` (5), `directory_watch_test.cpp` (3, against the real `ReadDirectoryChangesW` with a tiny buffer), `legacy_update_table_test.cpp` (3), `pattern_migrate_logic_test.cpp` (+2: memchr scan and single-scan phase 2 against the old code).
+
 ## [v1.8.1] - 2026-12-06
 
 Closes the network hole v1.8.0 left open in the Lua sandbox.
@@ -21,7 +54,7 @@ Closes the network hole v1.8.0 left open in the Lua sandbox.
 - `luaconfig_concurrency_test.cpp` (+3: only `manifest.lua` has http, a late pack stays blocked and cannot replace the callbacks, deleting `manifest.lua` drops them, a pack that poisons `pcall` / `string.gsub` / `table.sort` / string methods catches nothing). Existing tests that used `http_get` or the callbacks from other file names now use `manifest.lua`.
 - Verified: 726/726 in Release and Debug (1 skipped: a symlink test), warnings 9/8 as before, `TokeerUri` the only export at ordinal 1, static `/MT` (imports: WINHTTP, bcrypt, KERNEL32, USER32, ADVAPI32).
 
-## [v1.8.0] - Unreleased
+## [v1.8.0] - 2026-12-05
 
 Selective port of upstream v1.1.0/v1.1.1 (P1, P2; security fixes R5, R6; scan R3) and a hardening of everything that could load foreign code. The upstream `dwmapi` proxy rewrite (P3) was dropped.
 

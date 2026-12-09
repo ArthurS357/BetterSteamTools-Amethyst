@@ -34,6 +34,13 @@ level = "debug"
 # other files control it.  Both return
 # (body_string, status_code) on success, or (nil, error_msg) on failure.
 #
+# Limits (v1.8.2): 5 s of CPU per call (time in http_get/http_post excluded) and
+# 128 MB of memory; collectgarbage does not exist.  A response over 256 KB, or one
+# that takes over 30 s to read, makes the call fail.  manifest.lua starts from a
+# clean environment on every reload: what the previous version defined does not
+# persist, and a reload with errors keeps the previous version.  addappid stores a
+# key only if it is exactly 64 hex digits.
+#
 # -- Example: try wudrm (plain-text uint64), fall back to steamrun (JSON).
 # -- Return a digit *string* to avoid double-precision loss > 2^53.
 # function fetch_manifest_code(gid)
@@ -179,14 +186,9 @@ enabled = false
 # server (stats.opensteamtool.com) and reveals which apps you launch. Opt-in only.
 enable_api = false
 
-[update]
-# Self-update on startup.
-# DISABLED IN THIS FORK: the self-update code path is compiled out entirely
-# (see dllmain.cpp). The original behaviour downloaded a replacement DLL from the
-# upstream project's repositories and overwrote OpenSteamTool.dll in place, which
-# is a remote-code-execution vector and couples the fork to upstream infra.
-# This key is retained for config compatibility but has no effect.
-enabled = false
+# There is no [update] section: self-update was removed in v1.8.2 (it overwrote the
+# DLL with one fetched from upstream, a remote-code-execution vector). An [update]
+# table left in an old config is ignored.
 
 # Additional Lua config directories (optional).
 # Files are loaded after the default <Steam>/config/stplug-in folder.

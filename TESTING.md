@@ -39,7 +39,7 @@ A virtual machine is the safest option; a spare physical machine works too.
 
 **First use.** Copy `amethysttool.example.toml` to the Steam root directory and rename it to `amethysttool.toml`. Edit values as needed. If you don't provide a config, built-in defaults are used (no file is auto-created).
 
-- Keep the privacy defaults unless you have a reason to change them: `[stats] enable_api = false` and `[update] enabled = false` (self-update is compiled out regardless).
+- Keep the privacy defaults unless you have a reason to change them: `[stats] enable_api = false` (there is no self-update since v1.8.2; an `[update]` table is ignored).
 - For a Debug build, set `[log] level = "debug"` (or `trace`) so the log files are verbose.
 
 **Testing config migration.** To verify the `opensteamtool.toml → amethysttool.toml` fallback ([README → Config migration](README.md#config-migration)):
