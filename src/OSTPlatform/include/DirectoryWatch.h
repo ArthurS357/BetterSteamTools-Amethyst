@@ -47,6 +47,9 @@ namespace OSTPlatform::DirectoryWatch {
         bool Open(const std::string& directory, uint32_t bufferSize);
         bool IssueRead();
         std::vector<Change> Drain();
+        // True once, after a Drain() that found the buffer had overflowed: the changes since
+        // the previous Drain() were lost, so the caller must rescan the directory instead.
+        bool TakeOverflow();
         void Cancel();
 
         bool IsOpen() const;

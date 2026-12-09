@@ -1,0 +1,41 @@
+// Http::Execute's receive-loop decisions (v1.8.2), without WinHTTP: how much to read next,
+// when the cap proves the body was cut, when the 30 s budget is gone.
+#include "OSTPlatform/include/HttpLogic.h"
+
+#include <gtest/gtest.h>
+
+using namespace std::chrono_literals;
+using namespace OSTPlatform::Http::Logic;
+
+TEST(HttpLogic, ReadsEverythingAvailableWhileUnderTheCap) {
+    EXPECT_EQ(NextReadSize(100, 0, 1000), 100u);
+    EXPECT_EQ(NextReadSize(100, 800, 1000), 100u);
+}
+
+TEST(HttpLogic, AsksForOneByteMorePastTheCapSoATruncationIsProvable) {
+    EXPECT_EQ(NextReadSize(500, 800, 1000), 201u) << "cap + 1 - have";
+    EXPECT_EQ(NextReadSize(500, 1000, 1000), 1u) << "full at the cap: one probe byte";
+    EXPECT_EQ(NextReadSize(500, 1001, 1000), 0u);
+}
+
+TEST(HttpLogic, ABodyOfExactlyTheCapIsNotTruncated) {
+    EXPECT_FALSE(ExceededCap(1000, 1000));
+    EXPECT_TRUE(ExceededCap(1001, 1000));
+    EXPECT_FALSE(ExceededCap(0, 0));
+    EXPECT_TRUE(ExceededCap(1, 0));
+}
+
+TEST(HttpLogic, NoOverflowWithTheLargestCap) {
+    const std::size_t cap = 0xFFFFFFFFu;
+    EXPECT_EQ(NextReadSize(65536, 0, cap), 65536u);
+    EXPECT_EQ(NextReadSize(65536, cap, cap), 1u);
+}
+
+TEST(HttpLogic, TheReadBudgetIsThirtySeconds) {
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(DeadlinePassed(t0, t0));
+    EXPECT_FALSE(DeadlinePassed(t0, t0 + 29s));
+    EXPECT_TRUE(DeadlinePassed(t0, t0 + 30s));
+    EXPECT_TRUE(DeadlinePassed(t0, t0 + 31s));
+    EXPECT_TRUE(DeadlinePassed(t0, t0 + 2s, 1s));
+}

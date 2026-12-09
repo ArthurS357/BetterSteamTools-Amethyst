@@ -151,6 +151,10 @@ void WatcherThread() {
         return;
     }
 
+    // Set when a watch lost notifications to a buffer overflow (v1.8.2); the batch is then
+    // answered with a full rescan, since which files changed is unknown.
+    bool overflowed = false;
+
     auto drainEvent = [&](size_t idx,
                           std::unordered_map<std::string, ChangeAction>& accumulated,
                           std::vector<std::string>& order) {
@@ -158,6 +162,7 @@ void WatcherThread() {
         if (!watch || !watch->IsOpen()) return;
 
         MergeChanges(accumulated, order, ToFileChanges(g_watchDirs[idx], watch->Drain()));
+        if (watch->TakeOverflow()) overflowed = true;
         watch->IssueRead();
     };
 
@@ -187,7 +192,13 @@ void WatcherThread() {
             drainEvent(debounceResult.index, accumulated, order);
         }
 
-        if (!order.empty()) {
+        if (overflowed) {
+            overflowed = false;
+            LOG_PACKAGE_WARN("Lua watcher buffer overflowed, rescanning every Lua directory");
+            LuaConfig::ReloadDirectories(g_watchDirs);
+            Hooks_Package::NotifyLicenseChanged();
+            CloudRedirectHost::SyncAppSet();
+        } else if (!order.empty()) {
             ProcessChanges(FlattenChanges(accumulated, order));
         }
     }

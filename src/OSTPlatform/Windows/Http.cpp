@@ -1,6 +1,7 @@
 #include "include/Http.h"
 
 #include "include/Encoding.h"
+#include "include/HttpLogic.h"
 #include "include/Log.h"
 #include "include/Numbers.h"
 
@@ -181,8 +182,19 @@ Result Execute(const wchar_t* method,
             OSTP_LOG_WARN("{} - WinHttpQueryHeaders(status) failed (error={})", url ? url : "", GetLastError());
         }
 
+        // Two ways to stop before the body is whole: it outgrew maxBodyBytes, or the read took
+        // longer than kTotalReadBudget. Either leaves ok false (v1.8.2): a cut body must not
+        // pass for a complete one.
+        bool truncated = false;
+        const auto readStart = std::chrono::steady_clock::now();
         DWORD avail = 0;
         while (true) {
+            if (Logic::DeadlinePassed(readStart, std::chrono::steady_clock::now())) {
+                OSTP_LOG_WARN("{} - reading the body took more than {}s, giving up",
+                              url ? url : "", Logic::kTotalReadBudget.count());
+                truncated = true;
+                break;
+            }
             if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
                 OSTP_LOG_WARN("{} - WinHttpQueryDataAvailable failed (error={})", url ? url : "", GetLastError());
                 break;
@@ -190,16 +202,23 @@ Result Execute(const wchar_t* method,
             if (!avail) break;
 
             const size_t off = r.body.size();
-            r.body.resize(off + avail);
+            const size_t want = Logic::NextReadSize(avail, off, maxBodyBytes);
+            r.body.resize(off + want);
             DWORD read = 0;
-            if (!WinHttpReadData(hRequest, r.body.data() + off, avail, &read)) {
+            if (!WinHttpReadData(hRequest, r.body.data() + off, static_cast<DWORD>(want), &read)) {
                 OSTP_LOG_WARN("{} - WinHttpReadData(size={}) failed (error={})",
-                              url ? url : "", avail, GetLastError());
+                              url ? url : "", want, GetLastError());
                 r.body.resize(off);
                 break;
             }
             r.body.resize(off + read);
-            if (r.body.size() >= maxBodyBytes) break;
+            if (Logic::ExceededCap(r.body.size(), maxBodyBytes)) {
+                OSTP_LOG_WARN("{} - body is larger than the {}-byte limit, discarding the rest",
+                              url ? url : "", maxBodyBytes);
+                r.body.resize(maxBodyBytes);
+                truncated = true;
+                break;
+            }
         }
 
         if (r.status < 200 || r.status >= 300) {
@@ -211,7 +230,7 @@ Result Execute(const wchar_t* method,
             OSTP_LOG_TRACE("{} - response body={} ({}bytes)",
                            url ? url : "", r.body, r.body.size());
         }
-        r.ok = true;
+        r.ok = !truncated;
     }
 
     WinHttpCloseHandle(hRequest);

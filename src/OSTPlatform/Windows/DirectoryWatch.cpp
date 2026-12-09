@@ -34,6 +34,7 @@ struct Watch::Impl {
     OVERLAPPED overlapped{};
     std::vector<char> buffer;
     bool readPending = false;
+    bool overflowed = false;   // Windows dropped notifications (buffer too small for the burst)
 
     void Close() {
         if (dir) {
@@ -44,6 +45,7 @@ struct Watch::Impl {
         overlapped = {};
         buffer.clear();
         readPending = false;
+        overflowed = false;
         directory.clear();
     }
 };
@@ -120,9 +122,16 @@ std::vector<Change> Watch::Drain() {
     if (!IsOpen() || !impl_->readPending) return changes;
 
     DWORD bytesReturned = 0;
-    if (!GetOverlappedResult(impl_->dir.get(), &impl_->overlapped, &bytesReturned, FALSE) ||
-        bytesReturned == 0) {
+    const BOOL finished = GetOverlappedResult(impl_->dir.get(), &impl_->overlapped, &bytesReturned, FALSE);
+    if (!finished || bytesReturned == 0) {
         impl_->readPending = false;
+        // A read that completed with zero bytes is ReadDirectoryChangesW's overflow report:
+        // the burst did not fit in the buffer and every notification in it is gone. A failed
+        // read (cancelled, handle closed) is not.
+        if (finished) {
+            impl_->overflowed = true;
+            OSTP_LOG_WARN("DirectoryWatch: change buffer overflowed for '{}'", impl_->directory);
+        }
         return changes;
     }
 
@@ -143,6 +152,10 @@ std::vector<Change> Watch::Drain() {
     }
 
     return changes;
+}
+
+bool Watch::TakeOverflow() {
+    return impl_ && std::exchange(impl_->overflowed, false);
 }
 
 void Watch::Cancel() {

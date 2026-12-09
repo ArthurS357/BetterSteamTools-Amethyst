@@ -171,6 +171,8 @@ add_executable(AmethystToolTests
     ugc_logic_test.cpp
     luaconfig_concurrency_test.cpp
     lua_limits_logic_test.cpp
+    http_logic_test.cpp
+    directory_watch_test.cpp
     package_reconcile_logic_test.cpp
     index_rebuild_logic_test.cpp
     gate_skip_logic_test.cpp
@@ -234,6 +236,8 @@ add_executable(AmethystToolTests
     # Hooks_IPC_ISteamUGC.cpp; <cstdint>/<span> only, also built by the Linux CI.
     "${CMAKE_CURRENT_SOURCE_DIR}/../Utils/SteamMetadata/UgcLogic.cpp"
     "${_ostp}/Windows/MemoryQuery.cpp"
+    # The real ReadDirectoryChangesW wrapper, for directory_watch_test.cpp.
+    "${_ostp}/Windows/DirectoryWatch.cpp"
     # Binary-KeyValues schema/stats join behind LocalAchievements::Read, split
     # out so it compiles here without dllmain.h, spdlog or any file IO.
     "${CMAKE_CURRENT_SOURCE_DIR}/../Utils/Achievements/LocalAchievementsLogic.cpp"

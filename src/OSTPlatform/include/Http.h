@@ -25,7 +25,9 @@ namespace OSTPlatform::Http {
     struct Result {
         std::string body;
         uint32_t status = 0;
-        // True once WinHTTP produced a response; callers must still check status for 2xx.
+        // True once WinHTTP produced a response and its body was read whole; callers must
+        // still check status for 2xx. False when the body outgrew maxBodyBytes or took more
+        // than 30 s to arrive (body then holds what was read, status the server's).
         bool ok = false;
     };
 
@@ -40,7 +42,7 @@ namespace OSTPlatform::Http {
                    uint32_t timeoutRecv = 10000,
                    // Upper bound on the response body read into memory. The default
                    // suits small metadata (TOML/JSON); callers fetching larger payloads
-                   // (e.g. a DLL) must raise it. Reading stops once the cap is reached.
+                   // (e.g. a DLL) must raise it. A body larger than the cap makes the result not ok.
                    uint32_t maxBodyBytes = 256 * 1024);
 
 } // namespace OSTPlatform::Http
