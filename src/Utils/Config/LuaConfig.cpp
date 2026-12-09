@@ -69,7 +69,7 @@ namespace LuaConfig{
     // Lua API may be called from.
     //
     // Reload is atomic: while ParseFile runs a script, the lua_* callbacks only
-    // record their mutations (t_stagedOps). The commit then swaps the file's old
+    // record their mutations (t_staged). The commit then swaps the file's old
     // contribution for the new one under one exclusive g_stateMutex section, so a
     // reader sees the old file or the new one, never a gap or a partial parse.
     static std::shared_mutex g_stateMutex;
@@ -288,30 +288,29 @@ namespace LuaConfig{
                !(std::isalnum(static_cast<unsigned char>(chunk[after])) || chunk[after] == '_');
     }
 
-    // Non-null while this thread runs a file in ParseFile. thread_local, not a
-    // global: a manifest callback on another thread may call addappid during that
-    // parse, and must not have its mutation attributed to the file being parsed.
-    static thread_local std::vector<std::function<void()>>* t_stagedOps = nullptr;
-    static thread_local LuaLimits::StagedBudget* t_stagedBudget = nullptr;
+    // The config mutations of the file this thread is parsing, and their budget. Lives on
+    // ParseFile's stack; t_staged points at it meanwhile. thread_local, not a global: a
+    // manifest callback on another thread may call addappid during that parse, and must
+    // not have its mutation attributed to the file being parsed.
+    struct StagedParse;
+    static thread_local StagedParse* t_staged = nullptr;
 
-    struct StagedScope {
-        StagedScope(std::vector<std::function<void()>>& ops, LuaLimits::StagedBudget& budget) noexcept {
-            t_stagedOps = &ops;
-            t_stagedBudget = &budget;
-        }
-        ~StagedScope() {
-            t_stagedOps = nullptr;
-            t_stagedBudget = nullptr;
-        }
-        StagedScope(const StagedScope&) = delete;
-        StagedScope& operator=(const StagedScope&) = delete;
+    struct StagedParse {
+        std::vector<std::function<void()>> ops;
+        LuaLimits::StagedBudget budget;
+
+        StagedParse() noexcept { t_staged = this; }
+        ~StagedParse() { t_staged = nullptr; }
+        StagedParse(const StagedParse&) = delete;
+        StagedParse& operator=(const StagedParse&) = delete;
     };
+    static_assert(sizeof(std::function<void()>) <= LuaLimits::kStagedOpOverheadBytes);
 
     // Reserves one staged slot and its copied string bytes before constructing C++ strings
     // so a luaL_error cannot longjmp across live heap allocations.
     static bool TryReserveStagedOp(std::size_t payloadBytes) noexcept {
-        if (!t_stagedOps || !t_stagedBudget) return true;
-        if (t_overBudget || !t_stagedBudget->TryAdd(payloadBytes)) {
+        if (!t_staged) return true;
+        if (t_overBudget || !t_staged->budget.TryAdd(payloadBytes)) {
             t_overBudget = true;
             return false;
         }
@@ -322,10 +321,12 @@ namespace LuaConfig{
     // thread is parsing. Scripts cannot read config back, so deferring is invisible
     // to them. `op` runs under exclusive g_stateMutex and must not raise Lua errors.
     // Callers during ParseFile must reserve via TryReserveStagedOp first.
+    // OST_NOINLINE: CFunctions call it directly with a lambda of plain captures, and the
+    // std::function and lock it builds must stay out of their frames (see Stage* below).
     template <class Op>
-    static void ApplyConfigOp(Op op) {
-        if (t_stagedOps) {
-            t_stagedOps->emplace_back(std::move(op));
+    OST_NOINLINE static void ApplyConfigOp(Op op) {
+        if (t_staged) {
+            t_staged->ops.emplace_back(std::move(op));
             return;
         }
         std::unique_lock lock(g_stateMutex);
@@ -354,6 +355,9 @@ namespace LuaConfig{
     static std::string g_currentFile;
     static std::unordered_map<std::string, std::unordered_set<AppId_t>> g_fileDepots;
     static std::unordered_map<std::string, std::unordered_map<uint64_t, ManifestOverride>> g_fileManifestOverrides;
+    // v1.8.3: depot → the files whose g_fileManifestOverrides hold it, so a rebuild looks at
+    // those files only instead of every file (quadratic at load). Kept in step with it.
+    static std::unordered_map<uint64_t, std::unordered_set<std::string>> g_depotOverrideFiles;
     static std::unordered_map<std::string, uint64_t> g_fileParseSequence;
     static uint64_t g_nextFileParseSequence = 0;
     // Reference count: how many files provide each depot.
@@ -392,13 +396,21 @@ namespace LuaConfig{
         ManifestOverrides.erase(depotId);
     }
 
+    // The file parsed last that sets depotId wins; none left → no override.
     static void RebuildManifestOverride(uint64_t depotId) {
         const ManifestOverride* best = nullptr;
         uint64_t bestSeq = 0;
 
-        for (const auto& [file, overrides] : g_fileManifestOverrides) {
-            auto overrideIt = overrides.find(depotId);
-            if (overrideIt == overrides.end()) continue;
+        const auto filesIt = g_depotOverrideFiles.find(depotId);
+        if (filesIt == g_depotOverrideFiles.end()) {
+            ClearActiveManifestOverride(depotId);
+            return;
+        }
+        for (const std::string& file : filesIt->second) {
+            const auto fileIt = g_fileManifestOverrides.find(file);
+            if (fileIt == g_fileManifestOverrides.end()) continue;
+            const auto overrideIt = fileIt->second.find(depotId);
+            if (overrideIt == fileIt->second.end()) continue;
 
             auto seqIt = g_fileParseSequence.find(file);
             if (seqIt == g_fileParseSequence.end()) continue;
@@ -620,10 +632,6 @@ namespace LuaConfig{
         });
     }
 
-    OST_NOINLINE static void StageAddToken(AppId_t appId, uint64_t parsedToken) {
-        ApplyConfigOp([appId, parsedToken] { AccessTokenSet[appId] = parsedToken; });
-    }
-
     OST_NOINLINE static void StageLegacyCdKey(AppId_t appId, std::string_view keyView) {
         std::string cdKey(keyView);
         ApplyConfigOp([appId, cdKey = std::move(cdKey)] { LegacyCDKeySet[appId] = cdKey; });
@@ -638,28 +646,9 @@ namespace LuaConfig{
         });
     }
 
-    OST_NOINLINE static void StageForceDenuvo(AppId_t appId) {
-        ApplyConfigOp([appId] { ForcedDenuvoSet.insert(appId); });
-    }
-
     OST_NOINLINE static void StageEticketUrl(std::string_view urlView) {
         std::string url(urlView);
         ApplyConfigOp([url = std::move(url)] { EticketUrl = url; });
-    }
-
-    OST_NOINLINE static void StageManifestId(uint64_t depotId, uint64_t gid) {
-        ApplyConfigOp([depotId, override = ManifestOverride{ gid, 0 }] {
-            if (!g_currentFile.empty()) {
-                g_fileManifestOverrides[g_currentFile][depotId] = override;
-                RebuildManifestOverride(depotId);
-            } else {
-                SetActiveManifestOverride(depotId, override);
-            }
-        });
-    }
-
-    OST_NOINLINE static void StageSetStat(AppId_t appId, uint64_t steamId) {
-        ApplyConfigOp([appId, steamId] { StatSteamIdSet[appId] = steamId; });
     }
 
     OST_NOINLINE static bool WriteTicketHex(AppId_t appId, std::string_view hex, bool encrypted) {
@@ -745,7 +734,7 @@ namespace LuaConfig{
             }
             if (!TryReserveStagedOp(0))
                 return luaL_error(L, "addtoken: script exceeded its staged config budget");
-            StageAddToken(AppId, parsedToken);
+            ApplyConfigOp([AppId, parsedToken] { AccessTokenSet[AppId] = parsedToken; });
         }
 
         return 0;
@@ -803,7 +792,7 @@ namespace LuaConfig{
             return luaL_error(L, "forcedenuvo: appid out of range");
         if (!TryReserveStagedOp(0))
             return luaL_error(L, "forcedenuvo: script exceeded its staged config budget");
-        StageForceDenuvo(static_cast<AppId_t>(value));
+        ApplyConfigOp([appId = static_cast<AppId_t>(value)] { ForcedDenuvoSet.insert(appId); });
         return 0;
     }
 
@@ -847,7 +836,15 @@ namespace LuaConfig{
         if (!TryReserveStagedOp(0))
             return luaL_error(L, "setManifestid: script exceeded its staged config budget");
 
-        StageManifestId(depotId, gid);
+        ApplyConfigOp([depotId, override = ManifestOverride{ gid, 0 }] {
+            if (!g_currentFile.empty()) {
+                g_fileManifestOverrides[g_currentFile][depotId] = override;
+                g_depotOverrideFiles[depotId].insert(g_currentFile);
+                RebuildManifestOverride(depotId);
+            } else {
+                SetActiveManifestOverride(depotId, override);
+            }
+        });
         return 0;
     }
 
@@ -919,7 +916,7 @@ namespace LuaConfig{
         if (!TryReserveStagedOp(0))
             return luaL_error(L, "setStat: script exceeded its staged config budget");
 
-        StageSetStat(appId, steamId);
+        ApplyConfigOp([appId, steamId] { StatSteamIdSet[appId] = steamId; });
         return 0;
     }
 
@@ -1404,6 +1401,11 @@ namespace LuaConfig{
             affectedDepots.reserve(manifestIt->second.size());
             for (const auto& [depotId, _] : manifestIt->second) {
                 affectedDepots.push_back(depotId);
+                auto filesIt = g_depotOverrideFiles.find(depotId);
+                if (filesIt != g_depotOverrideFiles.end()) {
+                    filesIt->second.erase(filePath);
+                    if (filesIt->second.empty()) g_depotOverrideFiles.erase(filesIt);
+                }
             }
 
             g_fileManifestOverrides.erase(manifestIt);
@@ -1536,15 +1538,14 @@ namespace LuaConfig{
 
         // Neither lock is held across HTTP: lua_pcall may block in http_get/http_post
         // (which release g_luaMutex), and g_stateMutex is not taken until the commit.
-        std::vector<std::function<void()>> stagedOps;
-        LuaLimits::StagedBudget stagedBudget;
+        // Staging lasts to the end of ParseFile; the commit's ops never stage anything.
+        StagedParse staged;
         bool incomplete = false;
         bool overBudget = false;
         {
             LuaCall call;
             lua_State* L = call.get();
 
-            StagedScope stagedScope(stagedOps, stagedBudget);
             std::string chunk, line;
             // Only manifest.lua runs with the _ENV that holds http_get/http_post (v1.8.1). Each
             // parse gets a fresh one, kept alive by a registry ref until AdoptManifestEnv.
@@ -1686,7 +1687,7 @@ namespace LuaConfig{
                 g_fileParseSequence[filePath] = ++g_nextFileParseSequence;
                 g_fileMtime[filePath] = mtime;
                 g_currentFile = filePath;
-                for (const auto& op : stagedOps) {
+                for (const auto& op : staged.ops) {
                     op();
                 }
                 g_currentFile.clear();
@@ -1814,4 +1815,3 @@ namespace LuaConfig{
     }
 
 }
-#undef OST_NOINLINE

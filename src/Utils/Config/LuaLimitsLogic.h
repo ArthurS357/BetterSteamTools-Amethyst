@@ -52,18 +52,27 @@ namespace LuaLimits {
     inline constexpr std::size_t kMaxStagedOps = std::size_t{1} << 20;
     inline constexpr std::size_t kMaxStagedBytes = std::size_t{16} << 20;
 
-    // Tracks count and copied string bytes staged during one ParseFile run.
+    // v1.8.3: what one staged op costs the host besides its strings (a std::function in the
+    // vector is 64 bytes on MSVC x64), counted against kMaxStagedBytes. Without it a flood of
+    // string-less ops (addtoken, forcedenuvo) reached kMaxStagedOps x 64 B = 64 MB.
+    inline constexpr std::size_t kStagedOpOverheadBytes = 64;
+
+    // Tracks count and bytes (copied strings plus the per-op overhead) staged during one
+    // ParseFile run.
     class StagedBudget {
     public:
         constexpr StagedBudget(std::size_t maxOps = kMaxStagedOps,
-                               std::size_t maxBytes = kMaxStagedBytes) noexcept
-            : maxOps_(maxOps), maxBytes_(maxBytes) {}
+                               std::size_t maxBytes = kMaxStagedBytes,
+                               std::size_t perOpBytes = kStagedOpOverheadBytes) noexcept
+            : maxOps_(maxOps), maxBytes_(maxBytes), perOpBytes_(perOpBytes) {}
 
         [[nodiscard]] constexpr bool TryAdd(std::size_t payloadBytes) noexcept {
             if (ops_ >= maxOps_) return false;
-            if (payloadBytes > maxBytes_ || bytes_ > maxBytes_ - payloadBytes) return false;
+            if (payloadBytes > maxBytes_ || perOpBytes_ > maxBytes_ - payloadBytes) return false;
+            const std::size_t cost = payloadBytes + perOpBytes_;
+            if (bytes_ > maxBytes_ - cost) return false;
             ++ops_;
-            bytes_ += payloadBytes;
+            bytes_ += cost;
             return true;
         }
 
@@ -73,6 +82,7 @@ namespace LuaLimits {
     private:
         std::size_t maxOps_;
         std::size_t maxBytes_;
+        std::size_t perOpBytes_;
         std::size_t ops_ = 0;
         std::size_t bytes_ = 0;
     };

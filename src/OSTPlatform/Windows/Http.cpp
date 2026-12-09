@@ -182,6 +182,16 @@ Result Execute(const wchar_t* method,
             OSTP_LOG_WARN("{} - WinHttpQueryHeaders(status) failed (error={})", url ? url : "", GetLastError());
         }
 
+        // v1.8.3: one allocation up front when the server announces the size; never past the
+        // cap, so a lying Content-Length costs no more than a real body could.
+        DWORD contentLength = 0;
+        DWORD clSize = sizeof(contentLength);
+        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &contentLength, &clSize,
+                                WINHTTP_NO_HEADER_INDEX)) {
+            r.body.reserve((std::min)(static_cast<size_t>(contentLength), static_cast<size_t>(maxBodyBytes)));
+        }
+
         // Any way to stop before the body is whole (it outgrew maxBodyBytes, the read took
         // longer than TotalReadBudget, or a read failed) leaves ok false (v1.8.2):
         // a cut body must not pass for a complete one.

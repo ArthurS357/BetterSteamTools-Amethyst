@@ -403,6 +403,19 @@ namespace PatternMigrateLogic {
         std::vector<std::uint32_t> rvas;        // the first kMaxCandidates
     };
 
+    // How common a byte is in x64 code: its index in this list, most common first (padding
+    // 00/CC, REX prefixes, mov, SIB rsp, call, two-byte opcodes, lea...); unlisted bytes are
+    // rarer than all of these. ponytail: a fixed list, not a histogram of the image; measure
+    // one per image if scans still stall on a common anchor.
+    inline constexpr std::uint8_t kCommonX64Bytes[] = {
+        0x00, 0xCC, 0x48, 0x8B, 0x89, 0xFF, 0x24, 0x4C, 0x44, 0xE8,
+        0x0F, 0x8D, 0x83, 0x85, 0x74, 0x41, 0x49, 0x45, 0xC0, 0x01,
+    };
+    [[nodiscard]] constexpr std::size_t Rarity(std::uint8_t b) noexcept {
+        return static_cast<std::size_t>(std::find(std::begin(kCommonX64Bytes), std::end(kCommonX64Bytes), b)
+                                        - std::begin(kCommonX64Bytes));
+    }
+
     // Every offset of .text where the masked pattern matches. A pattern with no fixed
     // byte matches everywhere and is refused (empty result).
     [[nodiscard]] inline ScanResult ScanText(const ImageView& img, const std::vector<std::uint8_t>& bytes,
@@ -415,17 +428,21 @@ namespace PatternMigrateLogic {
         while (f0 < n && mask[f0] == 0) ++f0;
         if (f0 == n) return r;
         const std::size_t last = img.text.size() - n;
-        // v1.8.2: when the first fixed byte is exact (mask 0xFF, the usual case), memchr
-        // jumps from one occurrence of it to the next instead of testing every offset. The
-        // count stays exact: no match is skipped, only offsets whose first fixed byte
-        // cannot match.
-        const bool exactFirst = mask[f0] == 0xFF;
+        // v1.8.2: with an exact byte (mask 0xFF, the usual case) memchr jumps from one
+        // occurrence of it to the next instead of testing every offset. v1.8.3: that anchor is
+        // the rarest exact byte, not the first, which is often a REX.W 0x48. The count stays
+        // exact: no match is skipped, only offsets whose anchor byte cannot match.
+        std::size_t a = n;
+        for (std::size_t k = 0; k < n; ++k)
+            if (mask[k] == 0xFF && (a == n || Rarity(bytes[k]) > Rarity(bytes[a]))) a = k;
+        const bool exactAnchor = a != n;
+        if (!exactAnchor) a = f0;
         for (std::size_t i = 0; i <= last; ++i) {
-            if (exactFirst) {
-                const void* hit = std::memchr(img.text.data() + i + f0, bytes[f0], last - i + 1);
+            if (exactAnchor) {
+                const void* hit = std::memchr(img.text.data() + i + a, bytes[a], last - i + 1);
                 if (!hit) break;
-                i = static_cast<std::size_t>(static_cast<const std::uint8_t*>(hit) - img.text.data()) - f0;
-            } else if ((img.text[i + f0] & mask[f0]) != (bytes[f0] & mask[f0])) {
+                i = static_cast<std::size_t>(static_cast<const std::uint8_t*>(hit) - img.text.data()) - a;
+            } else if ((img.text[i + a] & mask[a]) != (bytes[a] & mask[a])) {
                 continue;
             }
             bool ok = true;

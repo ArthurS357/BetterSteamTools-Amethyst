@@ -954,6 +954,18 @@ namespace {
         // Occurrence at the very last offset, and a pattern as long as the text.
         patterns.push_back({ Bytes(text.end() - 3, text.end()), Bytes(3, 0xFF) });
         patterns.push_back({ text, Bytes(text.size(), 0xFF) });
+        // v1.8.3: memchr anchors on the rarest exact byte, so put it late: behind a common
+        // 0x48, wildcards and a partial mask, or as the only exact byte, at the end.
+        Pattern rareLate; rareLate.bytes.assign(text.begin() + 1400, text.begin() + 1409); rareLate.mask.assign(9, 0xFF);
+        rareLate.mask[1] = rareLate.mask[2] = 0;
+        rareLate.mask[3] = 0x0F;
+        patterns.push_back(rareLate);
+        Pattern onlyLast; onlyLast.bytes.assign(text.begin() + 2100, text.begin() + 2108); onlyLast.mask.assign(8, 0);
+        onlyLast.mask[0] = 0xF0;
+        onlyLast.mask[7] = 0xFF;
+        patterns.push_back(onlyLast);
+        patterns.push_back({ { 0x48, 0x48 }, Bytes(2, 0xFF) });   // every exact byte equally common
+        EXPECT_LT(Rarity(0x48), Rarity(0x37)) << "an unlisted byte must rank rarer than REX.W";
 
         for (const Pattern& p : patterns) {
             const ScanResult fast = ScanText(img, p.bytes, p.mask);

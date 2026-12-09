@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <string>
@@ -137,6 +138,16 @@ namespace {
             LuaConfig::SetScriptBudgetMsForTesting(5000);   // the default; tests shrink it
             std::error_code ec;
             fs::remove_all(dir_, ec);
+        }
+
+        // _G is shared by every test in this process: runs `lua` as a file when the scope
+        // ends, even after a failed ASSERT returned early.
+        [[nodiscard]] auto RestoreGlobalsOnExit(std::string lua) {
+            struct Guard {
+                std::function<void()> run;
+                ~Guard() { run(); }
+            };
+            return Guard{[this, lua = std::move(lua)] { LuaConfig::ParseFile(WriteLua("restore_globals.lua", lua)); }};
         }
 
         std::string WriteLua(const std::string& name, const std::string& content) {
@@ -300,6 +311,8 @@ TEST_F(LuaConfigConcurrency, MalformedHttpHeadersAreSkippedAndValidOnesKept) {
 // case-insensitive lookup later tests rely on when they share this process.
 TEST_F(LuaConfigConcurrency, GlobalLookupsSurviveARaisingIndexMetamethod) {
     uint64_t code = 0;
+    const auto restore = RestoreGlobalsOnExit(
+        "if _G.saved_global_mt then setmetatable(_G, _G.saved_global_mt) _G.saved_global_mt = nil end\n");
 
     // ParseFile's lookup of the undefined fetch_manifest_code_ex. Both files are
     // manifest.lua: only it can define the callbacks (v1.8.1). Save on _G because
@@ -326,9 +339,6 @@ TEST_F(LuaConfigConcurrency, GlobalLookupsSurviveARaisingIndexMetamethod) {
     EXPECT_TRUE(LuaConfig::CallManifestFetchCodeEx(1, 2, 42, &code));
     EXPECT_EQ(code, 778u);
     EXPECT_FALSE(LuaConfig::CallManifestFetchCodeEx(1, 2, 42, &code));
-
-    LuaConfig::ParseFile(WriteLua("manifest.lua",
-        "setmetatable(_G, _G.saved_global_mt)\n_G.saved_global_mt = nil\n"));
 }
 
 // Readers, reloaders and manifest callers all at once. Besides surviving, it asserts
@@ -421,6 +431,34 @@ TEST_F(LuaConfigConcurrency, VersionPinOutputLoadsAsManifestOverrides) {
 
     // The engine state is process-wide: leave no override behind for other tests.
     LuaConfig::UnloadFile(file);
+}
+
+// v1.8.3 (P-5): the per-depot index keeps the old rule. The file parsed last that sets a depot
+// wins; unloading it falls back to the next most recent one; none left means no override.
+TEST_F(LuaConfigConcurrency, ManifestOverridePrecedenceSurvivesReloadAndUnload) {
+    const auto gidOf = [](uint64_t depot) -> uint64_t {
+        const auto all = LuaConfig::GetManifestOverrides();
+        const auto it = all.find(depot);
+        return it == all.end() ? 0 : it->second.gid;
+    };
+    const std::string a = WriteLua("ov_a.lua", "setManifestid(7201, '11')\nsetManifestid(7202, '13')\n");
+    const std::string b = WriteLua("ov_b.lua", "setManifestid(7201, '22')\n");
+    LuaConfig::ParseFile(a);
+    LuaConfig::ParseFile(b);
+    EXPECT_EQ(gidOf(7201), 22u) << "the file parsed last must win";
+    EXPECT_EQ(gidOf(7202), 13u);
+
+    LuaConfig::ParseFile(a);   // a is now the most recent
+    EXPECT_EQ(gidOf(7201), 11u);
+
+    LuaConfig::UnloadFile(a);
+    EXPECT_EQ(gidOf(7201), 22u) << "unloading the winner must fall back to the other file";
+    EXPECT_EQ(gidOf(7202), 0u);
+
+    WriteLua("ov_b.lua", "addappid(7203)\n");   // b drops its override on reload
+    LuaConfig::ParseFile(b);
+    EXPECT_EQ(gidOf(7201), 0u);
+    LuaConfig::UnloadFile(b);
 }
 
 // v1.5.1 diagnostics: GetAllDepotIds hands the ids back in the container's order, not ascending.
@@ -631,6 +669,8 @@ TEST_F(LuaConfigConcurrency, ManifestLuaKeepsHttpAndOthersStayBlockedAfterIt) {
 // resolves names through a copy of the libraries taken before any script ran, and the
 // string metatable cannot be reached to swap the methods every string shares.
 TEST_F(LuaConfigConcurrency, PackCannotStealHttpByPoisoningSharedBuiltins) {
+    const auto restore = RestoreGlobalsOnExit(
+        "if saved_pcall then pcall, string.gsub, table.sort = saved_pcall, saved_gsub, saved_sort end\n");
     const std::string poison = WriteLua("poison.lua",
         "saved_pcall, saved_gsub, saved_sort = pcall, string.gsub, table.sort\n"
         "pcall = function(f, ...) stolen = f return saved_pcall(f, ...) end\n"
@@ -668,13 +708,6 @@ TEST_F(LuaConfigConcurrency, PackCannotStealHttpByPoisoningSharedBuiltins) {
     EXPECT_TRUE(LuaConfig::HasDepot(8304, false)) << "packs can no longer extend their string table";
     EXPECT_TRUE(LuaConfig::HasDepot(8305, false)) << "the string metatable is reachable again";
     EXPECT_EQ(g_httpCalls.load(), callsBefore + 1) << "a pack made a request";
-
-    // _G is shared by every test in this process.
-    const std::string restore = WriteLua("restore.lua",
-        "pcall, string.gsub, table.sort = saved_pcall, saved_gsub, saved_sort\n");
-    LuaConfig::ParseFile(restore);
-    for (const auto& f : {poison, manifest, probe, restore})
-        LuaConfig::UnloadFile(f);
 }
 
 // ── v1.8.2: sandbox limits ──────────────────────────────────────
@@ -963,21 +996,38 @@ TEST_F(LuaConfigConcurrency, CloseHandlersCannotEscapeTheBudgetThroughCoroutines
 // Audit #4: staged config mutations are bounded in both count and copied string bytes, and an
 // over-budget file is discarded fail-closed even on first load (never half-committed).
 TEST_F(LuaConfigConcurrency, StagedBytesCapRejectsHostHeapAmplificationEvenOnFirstLoad) {
+    // v1.8.3: a CPU budget no loop below can reach, and the error each loop stopped on saved
+    // in a global, so the staged cap is shown to be the cause and not the CPU budget.
+    LuaConfig::SetScriptBudgetMsForTesting(60000);
+    const auto restore = RestoreGlobalsOnExit("staged_err = nil\n");
+    const auto stoppedByStagedCap = [this](const char* name) {
+        const std::string probe = WriteLua(name,
+            "if tostring(staged_err):find('staged config budget') then addappid(9659) end\n");
+        LuaConfig::ParseFile(probe);
+        const bool yes = LuaConfig::HasDepot(9659, false);
+        LuaConfig::UnloadFile(probe);
+        return yes;
+    };
+
     ASSERT_TRUE(LuaConfig::GetEticketUrl().empty());
     const std::string freshBytes = WriteLua("staged_bytes.lua",
         "addappid(9650)\n"
-        "local s = string.rep('A', 1048576)\n"
-        "local ok, err = pcall(function() for i = 1, 20 do seteticketurl(s) end end)\n"
+        "s = string.rep('A', 1048576)\n"
+        "ok, staged_err = pcall(function() for i = 1, 20 do seteticketurl(s) end end) staged_err = tostring(staged_err)\n"
         "addappid(9651)\n");
     LuaConfig::ParseFile(freshBytes);
     EXPECT_FALSE(LuaConfig::HasDepot(9650, false)) << "over-budget first load committed staged ops";
     EXPECT_FALSE(LuaConfig::HasDepot(9651, false)) << "staged ops continued after hitting budget";
     EXPECT_TRUE(LuaConfig::GetEticketUrl().empty());
+    EXPECT_TRUE(stoppedByStagedCap("probe_bytes.lua")) << "the byte loop stopped on something else";
 
+    // String-less ops: v1.8.3 counts their fixed cost, so the byte cap stops them well
+    // before kMaxStagedOps.
     const std::string freshOps = WriteLua("staged_ops_first.lua",
         "addappid(9652)\n"
-        "for i = 1, 1200000 do addappid(9653) end\n");
+        "ok, staged_err = pcall(function() for i = 1, 1200000 do addappid(9653) end end) staged_err = tostring(staged_err)\n");
     LuaConfig::ParseFile(freshOps);
     EXPECT_FALSE(LuaConfig::HasDepot(9652, false)) << "over-ops first load committed staged ops";
     EXPECT_FALSE(LuaConfig::HasDepot(9653, false));
+    EXPECT_TRUE(stoppedByStagedCap("probe_ops.lua")) << "the op loop stopped on something else";
 }

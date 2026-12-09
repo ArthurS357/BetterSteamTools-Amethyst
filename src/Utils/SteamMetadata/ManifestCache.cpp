@@ -35,10 +35,10 @@ namespace {
 
     ManifestCacheLogic::FetchResult RealFetch(const std::string& url, uint32_t recvTimeoutMs) {
         const auto to = Config::GetManifestTimeouts();
-        const auto r = OSTPlatform::Http::Execute(
+        auto r = OSTPlatform::Http::Execute(
             L"GET", url.c_str(), nullptr, 0, nullptr,
             to.resolve, to.connect, to.send, recvTimeoutMs, kMaxBodyBytes);
-        return {r.body, r.status, r.ok};
+        return {std::move(r.body), r.status, r.ok};   // up to 64 MB: moved, not copied
     }
 
 } // namespace

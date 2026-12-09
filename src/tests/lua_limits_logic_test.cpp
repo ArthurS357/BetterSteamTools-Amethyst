@@ -60,18 +60,35 @@ TEST(LuaLimitsLogic, OnlySixtyFourHexDigitsAreAKey) {
 }
 
 TEST(LuaLimitsLogic, StagedBudgetCapsOpsAndCopiedBytesWithoutOverflow) {
-    StagedBudget byOps(2, 100);
+    StagedBudget byOps(2, 100, 0);
     EXPECT_TRUE(byOps.TryAdd(10));
     EXPECT_TRUE(byOps.TryAdd(10));
     EXPECT_FALSE(byOps.TryAdd(0));
     EXPECT_EQ(byOps.ops(), 2u);
     EXPECT_EQ(byOps.bytes(), 20u);
 
-    StagedBudget byBytes(100, 16);
+    StagedBudget byBytes(100, 16, 0);
     EXPECT_TRUE(byBytes.TryAdd(10));
     EXPECT_FALSE(byBytes.TryAdd(7));
     EXPECT_TRUE(byBytes.TryAdd(6));
     EXPECT_EQ(byBytes.ops(), 2u);
     EXPECT_EQ(byBytes.bytes(), 16u);
     EXPECT_FALSE(byBytes.TryAdd(static_cast<std::size_t>(-1)));
+}
+
+// v1.8.3 (P-2): every op costs its fixed overhead too, so ops without strings run into the
+// byte cap long before kMaxStagedOps.
+TEST(LuaLimitsLogic, StagedBudgetCountsAFixedCostPerOp) {
+    StagedBudget budget(100, 200, 64);
+    EXPECT_TRUE(budget.TryAdd(0));
+    EXPECT_TRUE(budget.TryAdd(10));
+    EXPECT_EQ(budget.bytes(), 138u);
+    EXPECT_FALSE(budget.TryAdd(0)) << "138 + 64 > 200";
+    EXPECT_EQ(budget.ops(), 2u);
+    EXPECT_FALSE(StagedBudget(100, 200, 64).TryAdd(static_cast<std::size_t>(-1) - 10)) << "overflow";
+
+    StagedBudget defaults;
+    std::size_t accepted = 0;
+    while (defaults.TryAdd(0)) ++accepted;
+    EXPECT_EQ(accepted, LuaLimits::kMaxStagedBytes / LuaLimits::kStagedOpOverheadBytes);
 }

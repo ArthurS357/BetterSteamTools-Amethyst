@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <thread>
 #include <unordered_map>
 
@@ -139,14 +140,10 @@ void WatcherThread() {
         LOG_PACKAGE_DEBUG("Watching Lua directory: {}", g_watchDirs[i]);
     }
 
-    bool allFailed = true;
-    for (auto* watch : watchPtrs) {
-        if (watch && watch->IsOpen()) {
-            allFailed = false;
-            break;
-        }
-    }
-    if (allFailed) {
+    const auto anyOpen = [&watchPtrs] {
+        return std::any_of(watchPtrs.begin(), watchPtrs.end(), [](const auto* w) { return w && w->IsOpen(); });
+    };
+    if (!anyOpen()) {
         LOG_PACKAGE_WARN("No Lua watch directories could be opened");
         return;
     }
@@ -180,10 +177,12 @@ void WatcherThread() {
         if (!g_running) break;
         if (waitResult.status == OSTPlatform::DirectoryWatch::WaitStatus::Timeout) continue;
         if (waitResult.status == OSTPlatform::DirectoryWatch::WaitStatus::Failed) {
-            if (std::none_of(watchPtrs.begin(), watchPtrs.end(), [](const auto* w) { return w && w->IsOpen(); })) {
+            if (!anyOpen()) {
                 LOG_PACKAGE_WARN("Lua watcher: all directory watches closed, stopping watcher thread");
                 break;
             }
+            // v1.8.3: WaitAny fails at once, so retrying straight away would spin a core.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
             continue;
         }
         if (waitResult.status != OSTPlatform::DirectoryWatch::WaitStatus::Signaled ||
