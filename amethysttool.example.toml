@@ -34,11 +34,13 @@ level = "debug"
 # other files control it.  Both return
 # (body_string, status_code) on success, or (nil, error_msg) on failure.
 #
-# Limits (v1.8.2): 5 s of CPU per call (time in http_get/http_post excluded),
-# 128 MB of Lua memory, and at most 1 048 576 config ops / 16 MB of staged
-# config strings per file; collectgarbage and xpcall do not exist (pcall stays),
-# and setmetatable refuses __gc.  A response over 256 KB, or one that takes over
-# 30 s to read, makes the call fail.  manifest.lua starts from a clean environment
+# Limits (v1.8.3): 5 s of CPU per call (time in http_get/http_post excluded),
+# 128 MB of Lua memory, and at most 16 MB of staged config per file (its strings
+# plus 64 bytes per op, at most 1 048 576 ops); collectgarbage and xpcall do not
+# exist (pcall stays), setmetatable refuses __gc and __close, and coroutine.close /
+# coroutine.wrap do not run the pending __close handlers of a coroutine that died
+# of an error (each let a loop escape the CPU budget).  A response over 256 KB,
+# or one that takes over 30 s to read, makes the call fail.  manifest.lua starts from a clean environment
 # on every reload: what the previous version defined does not persist, and a
 # reload with errors keeps the previous version.  addappid stores a key only if
 # it is exactly 64 hex digits.
@@ -188,7 +190,7 @@ enabled = false
 # server (stats.opensteamtool.com) and reveals which apps you launch. Opt-in only.
 enable_api = false
 
-# There is no [update] section: self-update was removed in v1.8.2 (it overwrote the
+# There is no [update] section: self-update was removed in v1.8.3 (it overwrote the
 # DLL with one fetched from upstream, a remote-code-execution vector). An [update]
 # table left in an old config is ignored.
 
