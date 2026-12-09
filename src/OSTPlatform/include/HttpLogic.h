@@ -16,12 +16,19 @@ namespace OSTPlatform::Http::Logic {
     // parked) forever.
     inline constexpr std::chrono::seconds kTotalReadBudget{30};
 
-    // Callers that request a longer per-read timeout (e.g. ManifestCache's 60 s cold-origin
-    // fetch up to 64 MB) get at least that much total read time; everyone else stays at 30 s.
-    [[nodiscard]] constexpr std::chrono::milliseconds TotalReadBudget(std::uint32_t timeoutRecvMs) noexcept {
-        const auto floorBudget = std::chrono::duration_cast<std::chrono::milliseconds>(kTotalReadBudget);
-        const std::chrono::milliseconds recv{timeoutRecvMs};
-        return recv > floorBudget ? recv : floorBudget;
+    // v1.8.3: a large body gets the time it needs at kMinBytesPerSecond (1 Mbit/s), so a 64 MB
+    // manifest still arrives over a 2 Mbit/s line; a caller with a longer per-read timeout gets
+    // at least that. Never under 30 s, never over kMaxTotalReadBudget. The default 256 KB cap
+    // (http_get/http_post, mirrors) stays at 30 s.
+    inline constexpr std::uint64_t kMinBytesPerSecond = 125'000;
+    inline constexpr std::chrono::seconds kMaxTotalReadBudget{600};
+
+    [[nodiscard]] constexpr std::chrono::milliseconds TotalReadBudget(std::uint32_t timeoutRecvMs,
+                                                                      std::uint32_t maxBodyBytes) noexcept {
+        using std::chrono::milliseconds;
+        const milliseconds bySize{static_cast<std::int64_t>(maxBodyBytes * 1000ull / kMinBytesPerSecond)};
+        const milliseconds wanted = std::max({milliseconds(kTotalReadBudget), milliseconds(timeoutRecvMs), bySize});
+        return std::min(wanted, milliseconds(kMaxTotalReadBudget));
     }
 
     // How many bytes to ask WinHTTP for next. One past the cap on purpose: a body of exactly

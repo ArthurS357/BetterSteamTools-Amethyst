@@ -20,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -425,48 +426,87 @@ namespace LuaConfig{
     //     post_body: string payload
     // ────────────────────────────────────────────────────────────────
 
-    // Serialise a Lua {key=val, ...} table at stack index idx into a
-    // wstring of "Key: Val\r\n" lines. Returns L"" if no table.
-    static std::wstring LuaHeadersToWstr(lua_State* L, int idx) {
-        std::wstring headers;
-        if (idx < 1 || !lua_istable(L, idx)) return headers;
+    // v1.8.3: a Lua error is a longjmp, and one that crosses a frame holding a C++ object with
+    // a destructor is undefined behaviour (MSVC: a $cppxdata$ entry for that frame). So the
+    // CFunctions below hold only C data; the strings live in the OST_NOINLINE helpers, which
+    // call no Lua API, and the reply reaches Lua through PushHttpReply under lua_pcall.
+
+    OST_NOINLINE static void WarnSkippedHeader() {
+        // The entry is not logged: header values can hold credentials.
+        LOG_WARN("http_get/http_post: skipped a header whose key or value is not a string");
+    }
+
+    // Pushes the {key=val, ...} table at stack index idx as one Lua string of "Key: Val\r\n"
+    // lines and returns it; returns null, pushing nothing, if there is no table. The string
+    // stays on the stack, which anchors it while the mutex is released.
+    static const char* PushHeaderLines(lua_State* L, int idx) {
+        if (lua_gettop(L) < idx || !lua_istable(L, idx)) return nullptr;
+        lua_pushliteral(L, "");
+        const int acc = lua_gettop(L);
         lua_pushnil(L);
-        while (lua_next(L, idx)) {
-            // lua_tostring returns null for a table or boolean, and on a number key
-            // converts it in place, which breaks lua_next. Number values are fine
-            // ("Content-Length": 5). A malformed entry costs that header, not Steam.
-            // The entry is not logged: header values can hold credentials.
+        while (lua_next(L, idx)) {              // acc, key, value
+            // A number key would be converted in place by lua_concat and break lua_next.
+            // Number values are fine ("Content-Length": 5); lua_concat converts its copy.
+            // A malformed entry costs that header, not Steam.
             if (lua_type(L, -2) == LUA_TSTRING && lua_isstring(L, -1)) {
-                std::string key(lua_tostring(L, -2));
-                std::string val(lua_tostring(L, -1));
-                headers += std::wstring(key.begin(), key.end())
-                        + L": " + std::wstring(val.begin(), val.end()) + L"\r\n";
+                lua_pushvalue(L, acc);
+                lua_pushvalue(L, -3);
+                lua_pushliteral(L, ": ");
+                lua_pushvalue(L, -4);
+                lua_pushliteral(L, "\r\n");
+                lua_concat(L, 5);
+                lua_replace(L, acc);
             } else {
-                LOG_WARN("http_get/http_post: skipped a header whose key or value is not a string");
+                WarnSkippedHeader();
             }
             lua_pop(L, 1);
         }
-        return headers;
+        return lua_tostring(L, acc);
+    }
+
+    // Runs the request with g_luaMutex released. Null on failure (or out of memory): the
+    // caller owns and deletes the result. No Lua API in here.
+    OST_NOINLINE static OSTPlatform::Http::Result* RunHttp(const wchar_t* method, const char* url,
+                                                           const char* body, size_t bodyLen,
+                                                           const char* headerLines) {
+        // Byte-wise widening, as before v1.8.3: header names and values are ASCII.
+        const std::wstring hdrs = headerLines
+            ? std::wstring(headerLines, headerLines + std::strlen(headerLines)) : std::wstring();
+        LuaMutexRelease unlocked;
+        auto r = OSTPlatform::Http::Execute(method, url, body, static_cast<uint32_t>(bodyLen),
+                                            hdrs.empty() ? nullptr : hdrs.c_str());
+        if (!r.ok) return nullptr;
+        return new (std::nothrow) OSTPlatform::Http::Result(std::move(r));
+    }
+
+    // Under lua_pcall, so an out-of-memory error unwinds no frame of ours.
+    static int PushHttpReply(lua_State* L) {
+        const auto* r = static_cast<const OSTPlatform::Http::Result*>(lua_touserdata(L, 1));
+        lua_pushlstring(L, r->body.data(), r->body.size());   // not pushstring: a NUL would cut it
+        lua_pushinteger(L, r->status);
+        return 2;
+    }
+
+    // → body, status_code; or nil, "HTTP request failed". Takes ownership of r.
+    static int ReturnHttpReply(lua_State* L, OSTPlatform::Http::Result* r) {
+        if (!r) {
+            lua_pushnil(L);
+            lua_pushliteral(L, "HTTP request failed");
+            return 2;
+        }
+        lua_pushcfunction(L, PushHttpReply);
+        lua_pushlightuserdata(L, r);
+        const int status = lua_pcall(L, 1, 2, 0);
+        delete r;
+        return status == LUA_OK ? 2 : lua_error(L);
     }
 
     static int lua_http_get(lua_State* L) {
         // http_get(url [, headers]) → body, status_code
         // url stays valid while unlocked: slot 1 of this coroutine's stack anchors it.
         const char* url = luaL_checkstring(L, 1);
-        auto hdrs = LuaHeadersToWstr(L, lua_gettop(L) >= 2 ? 2 : -1);
-        const auto r = [&] {
-            LuaMutexRelease unlocked;
-            return OSTPlatform::Http::Execute(L"GET", url, nullptr, 0,
-                                              hdrs.empty() ? nullptr : hdrs.c_str());
-        }();
-        if (r.ok) {
-            lua_pushlstring(L, r.body.data(), r.body.size());   // not pushstring: a NUL would cut the body
-            lua_pushinteger(L, r.status);
-        } else {
-            lua_pushnil(L);
-            lua_pushstring(L, "HTTP request failed");
-        }
-        return 2;
+        const char* hdrs = PushHeaderLines(L, 2);
+        return ReturnHttpReply(L, RunHttp(L"GET", url, nullptr, 0, hdrs));
     }
 
     static int lua_http_post(lua_State* L) {
@@ -475,20 +515,8 @@ namespace LuaConfig{
         size_t bodyLen = 0;
         const char* body = luaL_checklstring(L, 2, &bodyLen);
         const char* url = luaL_checkstring(L, 1);
-        auto hdrs = LuaHeadersToWstr(L, lua_gettop(L) >= 3 ? 3 : -1);
-        const auto r = [&] {
-            LuaMutexRelease unlocked;
-            return OSTPlatform::Http::Execute(L"POST", url, body, static_cast<uint32_t>(bodyLen),
-                                              hdrs.empty() ? nullptr : hdrs.c_str());
-        }();
-        if (r.ok) {
-            lua_pushlstring(L, r.body.data(), r.body.size());
-            lua_pushinteger(L, r.status);
-        } else {
-            lua_pushnil(L);
-            lua_pushstring(L, "HTTP request failed");
-        }
-        return 2;
+        const char* hdrs = PushHeaderLines(L, 3);
+        return ReturnHttpReply(L, RunHttp(L"POST", url, body, bodyLen, hdrs));
     }
 
     // Pushes a NEW _ENV for one parse of manifest.lua (v1.8.2: one per parse, not one for the
@@ -532,22 +560,23 @@ namespace LuaConfig{
     // ── Case-insensitive global function lookup ─────────────────
     // __index metamethod on _G: when a global name isn't found,
     // lower-case the name and look it up in g_func_registry.
-    static int case_insensitive_global_index(lua_State* L) {
-        const char* name = lua_tostring(L, 2);
-        if (!name) {
-            lua_pushnil(L);
-            return 1;
-        }
+    // No Lua API in here: the std::string must not share a frame with one (see Stage* below).
+    OST_NOINLINE static lua_CFunction FindRegisteredFunc(const char* name) {
         std::string lower;
         for (const char* p = name; *p; ++p) {
             lower += static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
         }
         auto it = g_func_registry.find(lower);
-        if (it != g_func_registry.end()) {
-            lua_pushcfunction(L, it->second);
-            return 1;
-        }
-        lua_pushnil(L);
+        return it != g_func_registry.end() ? it->second : nullptr;
+    }
+
+    static int case_insensitive_global_index(lua_State* L) {
+        const char* name = lua_tostring(L, 2);
+        const lua_CFunction fn = name ? FindRegisteredFunc(name) : nullptr;
+        if (fn)
+            lua_pushcfunction(L, fn);
+        else
+            lua_pushnil(L);
         return 1;
     }
 
@@ -906,24 +935,86 @@ namespace LuaConfig{
         }
     }
 
-    // setmetatable, refusing a metatable that has __gc. Lua runs finalizers with hooks off
-    // (lgc.c, GCTM), so a `__gc` that loops would hold g_luaMutex past the CPU budget and
-    // spend the host's memory headroom. Without `debug`, setmetatable is the only way to
-    // give an object a finalizer, and __gc only counts if the metatable has it right then.
+    // setmetatable, refusing a metatable that has __gc or __close. Lua runs finalizers with
+    // hooks off (lgc.c, GCTM), so a `__gc` that loops would hold g_luaMutex past the CPU
+    // budget and spend the host's memory headroom. Without `debug`, setmetatable is the only
+    // way to give an object a finalizer, and __gc only counts if the metatable has it right
+    // then. __close (v1.8.3) is refused too, but only as a first line: Lua looks __close up
+    // when it closes, so a script can still add it to the metatable afterwards. The real
+    // guard is GuardedCoroutineClose/GuardedCoroutineWrap below.
     // Upvalue 1 is the original setmetatable.
     static int SafeSetmetatable(lua_State* L) {
         if (lua_istable(L, 2)) {
-            lua_pushliteral(L, "__gc");
-            const int t = lua_rawget(L, 2);
-            lua_pop(L, 1);
-            if (t != LUA_TNIL)
-                return luaL_error(L, "__gc metamethods are not allowed");
+            for (const char* event : {"__gc", "__close"}) {
+                lua_pushstring(L, event);
+                const int t = lua_rawget(L, 2);
+                lua_pop(L, 1);
+                if (t != LUA_TNIL)
+                    return luaL_error(L, "%s metamethods are not allowed", event);
+            }
         }
         const int nargs = lua_gettop(L);
         lua_pushvalue(L, lua_upvalueindex(1));
         lua_insert(L, 1);
         lua_call(L, nargs, LUA_MULTRET);
         return lua_gettop(L);
+    }
+
+    // v1.8.3: a coroutine that died of an error is never closed. ScriptBudgetHook raises from
+    // inside luaD_hook, which left co->allowhook at 0; with no pcall inside the coroutine
+    // nothing sets it back, and lua_closethread (coroutine.close, and coroutine.wrap on error)
+    // would then run its pending __close handlers with hooks off, past the CPU budget.
+    // Pending __close handlers of such a coroutine are dropped: a deliberate difference from
+    // stock Lua, for coroutines only (a pcall on the main stack restores allowhook first).
+    static bool DiedOfError(lua_State* co) {
+        const int status = lua_status(co);
+        return status != LUA_OK && status != LUA_YIELD;
+    }
+
+    // coroutine.close. Upvalue 1 is the original.
+    static int GuardedCoroutineClose(lua_State* L) {
+        lua_State* co = lua_tothread(L, 1);
+        if (co && DiedOfError(co)) {
+            lua_pushboolean(L, 0);
+            lua_pushliteral(L, "cannot close a coroutine that died of an error");
+            return 2;
+        }
+        lua_pushvalue(L, lua_upvalueindex(1));
+        lua_insert(L, 1);
+        lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
+        return lua_gettop(L);
+    }
+
+    // The function coroutine.wrap returns: lcorolib's auxwrap without the lua_closethread.
+    // Upvalue 1 is the coroutine.
+    static int GuardedWrapCall(lua_State* L) {
+        lua_State* co = lua_tothread(L, lua_upvalueindex(1));
+        const int narg = lua_gettop(L);
+        if (!lua_checkstack(co, narg))
+            return luaL_error(L, "too many arguments to resume");
+        lua_xmove(L, co, narg);
+        int nres = 0;
+        const int status = lua_resume(co, L, narg, &nres);
+        if (status == LUA_OK || status == LUA_YIELD) {
+            if (!lua_checkstack(L, nres + 1)) {
+                lua_pop(co, nres);
+                return luaL_error(L, "too many results to resume");
+            }
+            lua_xmove(co, L, nres);
+            return nres;
+        }
+        lua_xmove(co, L, 1);            // the error, propagated as is
+        return lua_error(L);
+    }
+
+    // coroutine.wrap, built on GuardedWrapCall.
+    static int GuardedCoroutineWrap(lua_State* L) {
+        luaL_checktype(L, 1, LUA_TFUNCTION);
+        lua_State* co = lua_newthread(L);   // copies L's hook, as coroutine.create does
+        lua_pushvalue(L, 1);
+        lua_xmove(L, co, 1);
+        lua_pushcclosure(L, GuardedWrapCall, 1);
+        return 1;
     }
 
     // Audit M1. Must run before any script: it copies what Initialize installed.
@@ -1010,6 +1101,14 @@ namespace LuaConfig{
         lua_getglobal(g_lua_state, "setmetatable");
         lua_pushcclosure(g_lua_state, SafeSetmetatable, 1);
         lua_setglobal(g_lua_state, "setmetatable");
+        // v1.8.3: coroutine.close/wrap never close a coroutine that died of an error.
+        lua_getglobal(g_lua_state, LUA_COLIBNAME);
+        lua_getfield(g_lua_state, -1, "close");
+        lua_pushcclosure(g_lua_state, GuardedCoroutineClose, 1);
+        lua_setfield(g_lua_state, -2, "close");
+        lua_pushcfunction(g_lua_state, GuardedCoroutineWrap);
+        lua_setfield(g_lua_state, -2, "wrap");
+        lua_pop(g_lua_state, 1);
 
         // Set up case-insensitive global lookup via __index on _G's metatable.
         lua_getglobal(g_lua_state, "_G");

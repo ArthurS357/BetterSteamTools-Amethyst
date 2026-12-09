@@ -8,6 +8,7 @@
 
 #include <toml++/toml.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <mutex>
 
@@ -181,8 +182,10 @@ namespace {
                     snapshot.manifestTimeouts.connect = static_cast<uint32_t>(*val);
                 if (auto val = (*manifest)["timeout_send_ms"].value<int64_t>())
                     snapshot.manifestTimeouts.send = static_cast<uint32_t>(*val);
+                // v1.8.3: clamped, so a negative value cannot wrap to ~49 days. 0 keeps its
+                // meaning (no per-read limit; ManifestFailoverLogic::CapTimeouts bounds it).
                 if (auto val = (*manifest)["timeout_recv_ms"].value<int64_t>())
-                    snapshot.manifestTimeouts.recv = static_cast<uint32_t>(*val);
+                    snapshot.manifestTimeouts.recv = static_cast<uint32_t>(std::clamp<int64_t>(*val, 0, 600000));
             }
 
             // [log]

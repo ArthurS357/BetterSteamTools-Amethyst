@@ -920,6 +920,46 @@ TEST_F(LuaConfigConcurrency, XpcallIsGoneEverywhereAndCannotBypassBudget) {
     EXPECT_TRUE(LuaConfig::HasDepot(9152, false));
 }
 
+// v1.8.3 audit (CRITICAL): a budget error inside a coroutine with no pcall leaves its allowhook
+// at 0, and stock coroutine.wrap / coroutine.close then ran its pending __close handlers with
+// hooks off. setmetatable refuses __close; __close added to the metatable afterwards must not
+// run past the budget either way. Each file is one chunk (do ... end): locals do not span lines.
+TEST_F(LuaConfigConcurrency, CloseHandlersCannotEscapeTheBudgetThroughCoroutines) {
+    LuaConfig::SetScriptBudgetMsForTesting(300);
+    const std::string plain = WriteLua("close_plain.lua",
+        "ok, err = pcall(setmetatable, {}, {__close = function() end})\n"
+        "if not ok and tostring(err):find('__close') then addappid(9161) end\n"
+        "f = coroutine.wrap(function(a) local b = coroutine.yield(a + 1) return b * 2 end)\n"
+        "if f(1) == 2 and f(4581) == 9162 then addappid(9162) end\n"
+        "ok, err = pcall(coroutine.wrap(function() error('wrapped') end))\n"
+        "if not ok and tostring(err):find('wrapped') then addappid(9163) end\n");
+    LuaConfig::ParseFile(plain);
+    EXPECT_TRUE(LuaConfig::HasDepot(9161, false)) << "setmetatable accepted __close";
+    EXPECT_TRUE(LuaConfig::HasDepot(9162, false)) << "coroutine.wrap no longer resumes and yields";
+    EXPECT_TRUE(LuaConfig::HasDepot(9163, false)) << "coroutine.wrap lost the error";
+
+    const auto start = std::chrono::steady_clock::now();
+    const std::string viaWrap = WriteLua("close_wrap.lua",
+        "do\n"
+        "  local mt = {}\n"
+        "  local obj = setmetatable({}, mt)\n"
+        "  mt.__close = function() while true do end end\n"
+        "  pcall(coroutine.wrap(function() local x <close> = obj while true do end end))\n"
+        "end\n");
+    const std::string viaClose = WriteLua("close_close.lua",
+        "do\n"
+        "  local mt = {}\n"
+        "  local obj = setmetatable({}, mt)\n"
+        "  mt.__close = function() while true do end end\n"
+        "  local co = coroutine.create(function() local x <close> = obj while true do end end)\n"
+        "  coroutine.resume(co)\n"
+        "  coroutine.close(co)\n"
+        "end\n");
+    LuaConfig::ParseFile(viaWrap);
+    LuaConfig::ParseFile(viaClose);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s) << "a __close handler ran past the CPU budget";
+}
+
 // Audit #4: staged config mutations are bounded in both count and copied string bytes, and an
 // over-budget file is discarded fail-closed even on first load (never half-committed).
 TEST_F(LuaConfigConcurrency, StagedBytesCapRejectsHostHeapAmplificationEvenOnFirstLoad) {

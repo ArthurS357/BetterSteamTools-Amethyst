@@ -41,8 +41,28 @@ TEST(HttpLogic, TheReadBudgetIsThirtySeconds) {
 }
 
 TEST(HttpLogic, TotalReadBudgetFloorsAtThirtySecondsAndHonorsLargerRecvTimeout) {
-    EXPECT_EQ(TotalReadBudget(0), 30s);
-    EXPECT_EQ(TotalReadBudget(10000), 30s);
-    EXPECT_EQ(TotalReadBudget(30000), 30s);
-    EXPECT_EQ(TotalReadBudget(60000), 60s);
+    constexpr std::uint32_t kDefaultCap = 256 * 1024;   // http_get/http_post, mirrors
+    EXPECT_EQ(TotalReadBudget(0, kDefaultCap), 30s);
+    EXPECT_EQ(TotalReadBudget(10000, kDefaultCap), 30s);
+    EXPECT_EQ(TotalReadBudget(30000, kDefaultCap), 30s);
+    EXPECT_EQ(TotalReadBudget(60000, kDefaultCap), 60s);
+}
+
+// v1.8.2 regression: ManifestCache (64 MB cap, 60 s recv) got 60 s in total, so a 19 MB
+// manifest failed under ~2.5 Mbit/s and a 64 MB one under ~8.9 Mbit/s.
+TEST(HttpLogic, TotalReadBudgetLetsALargeBodyArriveOverASlowLine) {
+    constexpr std::uint32_t kMb = 1024 * 1024;
+    const auto secondsAt = [](std::uint64_t bytes, std::uint64_t bitsPerSecond) {
+        return std::chrono::milliseconds(bytes * 8 * 1000 / bitsPerSecond);
+    };
+    for (const std::uint32_t size : {19 * kMb, 32 * kMb, 64 * kMb}) {
+        const auto budget = TotalReadBudget(60000, 64 * kMb);
+        EXPECT_GT(budget, secondsAt(size, 2'000'000)) << size;
+        EXPECT_GT(budget, secondsAt(size, 8'000'000)) << size;
+    }
+}
+
+TEST(HttpLogic, TotalReadBudgetIsCapped) {
+    EXPECT_EQ(TotalReadBudget(0xFFFFFFFFu, 256 * 1024), kMaxTotalReadBudget);
+    EXPECT_EQ(TotalReadBudget(0, 0xFFFFFFFFu), kMaxTotalReadBudget);
 }
