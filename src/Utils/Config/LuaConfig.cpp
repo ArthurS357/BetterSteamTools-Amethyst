@@ -3,6 +3,7 @@
 #include "OSTPlatform/include/Http.h"
 #include "OSTPlatform/include/Numbers.h"
 #include "Utils/Config/LuaConfig.h"
+#include "Utils/Config/LuaLimitsLogic.h"
 #include "Utils/SteamMetadata/StatsClient.h"
 #include "Utils/Tickets/AppTicket.h"
 
@@ -13,6 +14,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -77,6 +79,37 @@ namespace LuaConfig{
     // manifest.lua passed it along. Set once, under g_luaMutex.
     static int g_manifestBaseRef = LUA_NOREF;
 
+    // Path of the manifest.lua whose env is g_manifestEnvRef (v1.8.2). With several
+    // [lua].paths the one parsed last wins; deleting another manifest.lua leaves the env be.
+    // Read and written only under g_luaMutex.
+    static std::string g_manifestOwner;
+
+    // v1.8.2 limits. The interpreter runs inside steam.exe with g_luaMutex held, so a script
+    // that never returns would stall every Steam thread that asks Lua anything.
+    //  * CPU: a count hook (every kHookStep VM instructions) raises an error once the LuaCall
+    //    has used its budget. lua_newthread copies the hook, so every LuaCall coroutine, and
+    //    any coroutine a script creates, has it. HTTP time does not count: LuaMutexRelease
+    //    pushes the deadline out by the time spent there. Past the deadline the hook fires on
+    //    every instruction, so a loop wrapped in pcall cannot swallow the error and go on.
+    //    Not interruptible: one long C function (string.rep, a pathological pattern).
+    //  * Memory: LimitedAlloc below; see LuaLimits::kMemoryCap / kHostHeadroom.
+    using LuaClock = std::chrono::steady_clock;
+    static constexpr int kHookStep = 10000;
+    static std::atomic<unsigned> g_scriptBudgetMs{LuaLimits::kScriptBudgetMs};
+    static thread_local LuaClock::time_point t_deadline = LuaClock::time_point::max();
+    // True while Lua runs script code (lua_pcall / luaL_loadstring); false for our own API calls.
+    static thread_local bool t_inScript = false;
+    static LuaLimits::MemoryBudget g_luaMemory{LuaLimits::kMemoryCap, LuaLimits::kHostHeadroom};
+
+    // Sets this thread's deadline for the life of one LuaCall. A member of LuaCall declared
+    // before the coroutine, so the deadline already exists when lua_newthread can run a __gc.
+    struct CallDeadline {
+        CallDeadline() { t_deadline = LuaClock::now() + std::chrono::milliseconds(g_scriptBudgetMs.load()); }
+        ~CallDeadline() { t_deadline = LuaClock::time_point::max(); }
+        CallDeadline(const CallDeadline&) = delete;
+        CallDeadline& operator=(const CallDeadline&) = delete;
+    };
+
     // Scope for any code touching Lua: holds g_luaMutex and owns a coroutine, a Lua
     // stack private to this call. That private stack is what lets LuaMutexRelease
     // run other Lua code mid-call: releasing the mutex on a shared stack would let
@@ -89,6 +122,7 @@ namespace LuaConfig{
     public:
         LuaCall()
             : lock_(g_luaMutex),
+              deadline_(),
               L_(lua_newthread(g_lua_state)),
               ref_(luaL_ref(g_lua_state, LUA_REGISTRYINDEX)) {}
         ~LuaCall() { luaL_unref(g_lua_state, LUA_REGISTRYINDEX, ref_); }
@@ -99,20 +133,84 @@ namespace LuaConfig{
 
     private:
         std::unique_lock<std::mutex> lock_;
+        CallDeadline deadline_;
         lua_State* L_;
         int ref_;
     };
 
     // Drops g_luaMutex for the scope of a blocking call made from a Lua C function.
     // No Lua API inside the scope (other threads are running Lua), and no Lua error
-    // can skip the re-lock because none can be raised there.
+    // can skip the re-lock because none can be raised there. The time spent here is
+    // added to this thread's deadline: waiting on the network is not script CPU.
     class LuaMutexRelease {
     public:
-        LuaMutexRelease() { g_luaMutex.unlock(); }
-        ~LuaMutexRelease() { g_luaMutex.lock(); }
+        LuaMutexRelease() : start_(LuaClock::now()) { g_luaMutex.unlock(); }
+        ~LuaMutexRelease() {
+            g_luaMutex.lock();
+            if (t_deadline != LuaClock::time_point::max())
+                t_deadline += LuaClock::now() - start_;
+        }
         LuaMutexRelease(const LuaMutexRelease&) = delete;
         LuaMutexRelease& operator=(const LuaMutexRelease&) = delete;
+
+    private:
+        LuaClock::time_point start_;
     };
+
+    // Count hook, see the limits comment above. The reset in the first branch is for a
+    // coroutine that inherited the per-instruction rate from a thread that ran out of budget.
+    static void ScriptBudgetHook(lua_State* L, lua_Debug*) {
+        if (LuaClock::now() < t_deadline) {
+            if (lua_gethookcount(L) != kHookStep)
+                lua_sethook(L, ScriptBudgetHook, LUA_MASKCOUNT, kHookStep);
+            return;
+        }
+        lua_sethook(L, ScriptBudgetHook, LUA_MASKCOUNT, 1);
+        luaL_error(L, "script exceeded its CPU budget");
+    }
+
+    // Marks the Lua calls that run script code, for LimitedAlloc's headroom rule.
+    struct ScriptScope {
+        ScriptScope() { t_inScript = true; }
+        ~ScriptScope() { t_inScript = false; }
+        ScriptScope(const ScriptScope&) = delete;
+        ScriptScope& operator=(const ScriptScope&) = delete;
+    };
+
+    static int ProtectedCall(lua_State* L, int nargs, int nresults) {
+        ScriptScope scope;
+        return lua_pcall(L, nargs, nresults, 0);
+    }
+
+    // lua_Alloc with a ceiling. When ptr is null, osize is a LUA_T* type tag and not a size:
+    // the old size is 0 then. A refused growth leaves the old block untouched, as realloc does.
+    static void* LimitedAlloc(void* ud, void* ptr, std::size_t osize, std::size_t nsize) {
+        auto* budget = static_cast<LuaLimits::MemoryBudget*>(ud);
+        const std::size_t oldSize = ptr ? osize : 0;
+        if (nsize == 0) {
+            budget->Apply(oldSize, 0);
+            std::free(ptr);
+            return nullptr;
+        }
+        if (!budget->Allows(oldSize, nsize, !t_inScript))
+            return nullptr;
+        void* const grown = std::realloc(ptr, nsize);
+        if (grown)
+            budget->Apply(oldSize, nsize);
+        else if (nsize <= oldSize)
+            return ptr;   // Lua assumes shrinking cannot fail; the block is unchanged
+        return grown;
+    }
+
+    // The same file spelled with another case or slash: the startup scan and the watcher
+    // build their paths separately.
+    static bool SamePath(const std::string& a, const std::string& b) {
+        const auto fold = [](char c) {
+            return c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        };
+        return a.size() == b.size() &&
+               std::ranges::equal(a, b, [&](char x, char y) { return fold(x) == fold(y); });
+    }
 
     // Raw on purpose, for lookups made outside lua_pcall: a script can replace _G's
     // metatable, and an __index that raises (strict-mode style) would escape with no
@@ -274,7 +372,7 @@ namespace LuaConfig{
 
     // ── Lua HTTP helpers ──────────────────────────────────────────
     // v1.8.1: NOT globals. They live only in manifest.lua's private _ENV (see
-    // PushManifestEnv), so every other .lua file sees http_get/http_post as nil.
+    // NewManifestEnv), so every other .lua file sees http_get/http_post as nil.
     //   http_get(url [, headers]) → body, status_code
     //     headers: optional table, e.g. {["Accept"]="application/json"}
     //
@@ -317,7 +415,7 @@ namespace LuaConfig{
                                               hdrs.empty() ? nullptr : hdrs.c_str());
         }();
         if (r.ok) {
-            lua_pushstring(L, r.body.c_str());
+            lua_pushlstring(L, r.body.data(), r.body.size());   // not pushstring: a NUL would cut the body
             lua_pushinteger(L, r.status);
         } else {
             lua_pushnil(L);
@@ -339,7 +437,7 @@ namespace LuaConfig{
                                               hdrs.empty() ? nullptr : hdrs.c_str());
         }();
         if (r.ok) {
-            lua_pushstring(L, r.body.c_str());
+            lua_pushlstring(L, r.body.data(), r.body.size());
             lua_pushinteger(L, r.status);
         } else {
             lua_pushnil(L);
@@ -348,18 +446,15 @@ namespace LuaConfig{
         return 2;
     }
 
-    // Pushes manifest.lua's _ENV, creating it on first use: a table holding http_get and
-    // http_post, falling back to the Initialize-time copy of the libraries (not the live
-    // _G: audit M1). Other scripts' globals are reached only through an explicit _G.name,
-    // which packs control: manifest.lua must never pass http_get/http_post or its own
-    // functions to anything read through _G.
-    // Functions and globals manifest.lua defines land here, not in _G, and persist across
-    // reloads like globals always did.
-    static void PushManifestEnv(lua_State* L) {
-        if (g_manifestEnvRef != LUA_NOREF) {
-            lua_rawgeti(L, LUA_REGISTRYINDEX, g_manifestEnvRef);
-            return;
-        }
+    // Pushes a NEW _ENV for one parse of manifest.lua (v1.8.2: one per parse, not one for the
+    // life of the process): a table holding http_get and http_post, falling back to the
+    // Initialize-time copy of the libraries (not the live _G: audit M1). Other scripts'
+    // globals are reached only through an explicit _G.name, which packs control: manifest.lua
+    // must never pass http_get/http_post or its own functions to anything read through _G.
+    // Functions and globals manifest.lua defines land here, not in _G. A reload starts from
+    // a clean table, so what the file no longer defines is gone, and AdoptManifestEnv decides
+    // whether the new one replaces the current one.
+    static void NewManifestEnv(lua_State* L) {
         lua_newtable(L);
         lua_pushcfunction(L, lua_http_get);
         lua_setfield(L, -2, "http_get");
@@ -369,8 +464,24 @@ namespace LuaConfig{
         lua_rawgeti(L, LUA_REGISTRYINDEX, g_manifestBaseRef);
         lua_setfield(L, -2, "__index");
         lua_setmetatable(L, -2);
-        lua_pushvalue(L, -1);
-        g_manifestEnvRef = luaL_ref(L, LUA_REGISTRYINDEX);
+    }
+
+    // End of a manifest.lua parse: the env it ran in (newRef, a registry ref) becomes the
+    // current one when the parse ran clean, or when there is no current one to protect. A
+    // parse with errors never replaces a working env, which keeps its functions and its
+    // globals until a clean parse or the file's deletion. Caller holds g_luaMutex.
+    static void AdoptManifestEnv(lua_State* L, int newRef, const std::string& filePath, bool clean) {
+        if (!g_manifestOwner.empty() && !SamePath(g_manifestOwner, filePath))
+            LOG_WARN("two manifest.lua files in the Lua paths ({} and {}): the one parsed last wins",
+                     g_manifestOwner, filePath);
+        if (clean || g_manifestEnvRef == LUA_NOREF) {
+            luaL_unref(L, LUA_REGISTRYINDEX, g_manifestEnvRef);   // a negative ref is ignored
+            g_manifestEnvRef = newRef;
+            g_manifestOwner = filePath;
+        } else {
+            luaL_unref(L, LUA_REGISTRYINDEX, newRef);
+            LOG_WARN("manifest.lua: errors in the new version, keeping the previous one");
+        }
     }
 
     // ── Case-insensitive global function lookup ─────────────────
@@ -409,27 +520,32 @@ namespace LuaConfig{
         int argc = lua_gettop(L);
         // Validate argument count and required argument types.
         if (argc == 0) {
-            return luaL_error(L, "");
+            return luaL_error(L, "addappid requires (id: integer [, unused [, key: string]])");
         }
         if (!lua_isinteger(L, 1)) {
-            return luaL_error(L, "");
+            return luaL_error(L, "addappid: the id (argument 1) must be an integer");
         }
 
         // Read the first argument as app/depot id.
         lua_Integer value = lua_tointeger(L, 1);
         // Ensure the value fits into uint32_t range.
         if (value < 0 || value > UINT32_MAX)
-            return luaL_error(L, "");
+            return luaL_error(L, "addappid: the id is out of range (0..4294967295)");
         AppId_t DepotId = (uint32_t)value;
         // Read the optional third argument as a key.
         std::string Key = "";
         if (argc > 2) {
             if (!lua_isstring(L, 3))
-                return luaL_error(L, "");
-            const char* key = lua_tostring(L, 3);
-            // Keep only keys with exactly 64 characters.
-            if (strlen(key) == 64) {
-                Key = std::string(key);
+                return luaL_error(L, "addappid: the key (argument 3) must be a string");
+            size_t keyLen = 0;
+            const char* key = lua_tolstring(L, 3, &keyLen);
+            // Keep only keys of exactly 64 hex digits (v1.8.2: not just 64 characters). A key
+            // that fails is dropped, never stored: the depot is still added, without it. The
+            // key itself is never logged.
+            if (LuaLimits::IsHexKey64(std::string_view(key, keyLen))) {
+                Key = std::string(key, keyLen);
+            } else if (keyLen != 0) {
+                LOG_WARN("addappid({}): key ignored, it is not 64 hex digits", DepotId);
             }
         }
         // Every error path is above: no luaL_error (longjmp) past this point.
@@ -464,26 +580,26 @@ namespace LuaConfig{
         int argc = lua_gettop(L);
         // Validate argument count and required argument types.
         if (argc == 0) {
-            return luaL_error(L, "");
+            return luaL_error(L, "addtoken requires (appid: integer [, token: string])");
         }
         if (!lua_isinteger(L, 1)) {
-            return luaL_error(L, "");
+            return luaL_error(L, "addtoken: the appid (argument 1) must be an integer");
         }
 
         // Read the first argument as app/depot id.
         lua_Integer value = lua_tointeger(L, 1);
         // Ensure the value fits into uint32_t range.
         if (value < 0 || value > UINT32_MAX)
-            return luaL_error(L, "");
+            return luaL_error(L, "addtoken: the appid is out of range (0..4294967295)");
         AppId_t AppId = (uint32_t)value;
         // Read the second argument as a token.
         if (argc > 1) {
             if (!lua_isstring(L, 2))
-                return luaL_error(L, "");
+                return luaL_error(L, "addtoken: the token (argument 2) must be a string");
             const char* token = lua_tostring(L, 2);
             uint64_t parsedToken = 0;
             if (!ParseUInt64Decimal(token, &parsedToken)) {
-                return luaL_error(L, "");
+                return luaL_error(L, "addtoken: the token must be a decimal uint64");
             }
             ApplyConfigOp([AppId, parsedToken] { AccessTokenSet[AppId] = parsedToken; });
         }
@@ -495,19 +611,19 @@ namespace LuaConfig{
         // setlegacycdkey(integer appid, string key)
         int argc = lua_gettop(L);
         if (argc < 2) {
-            return luaL_error(L, "");
+            return luaL_error(L, "setlegacycdkey requires (appid: integer, key: string)");
         }
         if (!lua_isinteger(L, 1)) {
-            return luaL_error(L, "");
+            return luaL_error(L, "setlegacycdkey: the appid (argument 1) must be an integer");
         }
         // Read the first argument as appid.
         lua_Integer value = lua_tointeger(L, 1);
         if (value < 0 || value > UINT32_MAX)
-            return luaL_error(L, "");
+            return luaL_error(L, "setlegacycdkey: the appid is out of range (0..4294967295)");
         AppId_t AppId = (uint32_t)value;
         // Read the second argument as the CD key, stored verbatim.
         if (!lua_isstring(L, 2))
-            return luaL_error(L, "");
+            return luaL_error(L, "setlegacycdkey: the key (argument 2) must be a string");
         ApplyConfigOp([AppId, cdKey = std::string(lua_tostring(L, 2))] { LegacyCDKeySet[AppId] = cdKey; });
         return 0;
     }
@@ -739,9 +855,13 @@ namespace LuaConfig{
         std::scoped_lock lock(g_luaMutex);
         if (g_lua_state)
             return true;
-        g_lua_state = luaL_newstate();
+        // v1.8.2: luaL_newstate, minus its default allocator (LimitedAlloc caps the heap) and
+        // its default warnings. The panic function only has to return: Lua then aborts, as the
+        // stock one does after printing.
+        g_lua_state = lua_newstate(LimitedAlloc, &g_luaMemory, luaL_makeseed(nullptr));
         if (!g_lua_state)
             return false;
+        lua_atpanic(g_lua_state, [](lua_State*) { return 0; });
         // Sandbox (v1.8.0): .lua files are untrusted and run inside steam.exe, so only
         // libraries with no reach outside the interpreter are opened. No package
         // (loadlib/require load DLLs), os (processes, files), io or debug.
@@ -758,7 +878,9 @@ namespace LuaConfig{
             lua_pop(g_lua_state, 1);
         }
         // The base library still reads files and loads bytecode, which can corrupt memory.
-        for (const char* name : {"dofile", "loadfile", "load"}) {
+        // collectgarbage (v1.8.2): "stop" would switch the collector off for every script
+        // and for the engine, and the memory cap relies on it running.
+        for (const char* name : {"dofile", "loadfile", "load", "collectgarbage"}) {
             lua_pushnil(g_lua_state);
             lua_setglobal(g_lua_state, name);
         }
@@ -786,8 +908,14 @@ namespace LuaConfig{
         register_func(g_lua_state, "setappticket", lua_setAppticket);
         register_func(g_lua_state, "seteticket", lua_setEticket);
         register_func(g_lua_state, "setstat", lua_setStat);
-        IsolateManifestBuiltins(g_lua_state);   // last: copies everything above
+        IsolateManifestBuiltins(g_lua_state);   // copies everything above
+        // Last: lua_newthread copies the hook from here to every LuaCall coroutine.
+        lua_sethook(g_lua_state, ScriptBudgetHook, LUA_MASKCOUNT, kHookStep);
         return true;
+    }
+
+    void SetScriptBudgetMsForTesting(unsigned milliseconds) {
+        g_scriptBudgetMs = milliseconds;
     }
 
     // ── public query API ─────────────────────────────────────────
@@ -923,7 +1051,7 @@ namespace LuaConfig{
         PushManifestFn(L, "fetch_manifest_code");
         lua_pushinteger(L, static_cast<lua_Integer>(gid));
 
-        if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
+        if (ProtectedCall(L, 1, 1) != LUA_OK) {
             LOG_MANIFEST_WARN("fetch_manifest_code({}) error: {}", gid,
                              lua_tostring(L, -1));
             lua_pop(L, 1);
@@ -979,7 +1107,7 @@ namespace LuaConfig{
         lua_pushinteger(L, static_cast<lua_Integer>(depot_id));
         lua_pushinteger(L, static_cast<lua_Integer>(gid));
 
-        if (lua_pcall(L, 3, 1, 0) != LUA_OK) {
+        if (ProtectedCall(L, 3, 1) != LUA_OK) {
             LOG_MANIFEST_WARN("fetch_manifest_code_ex({}, {}, {}) error: {}", app_id, depot_id, gid,
                              lua_tostring(L, -1));
             lua_pop(L, 1);
@@ -1082,15 +1210,22 @@ namespace LuaConfig{
         LogUnload(filePath, stats);
 
         // Deleting manifest.lua also drops its _ENV, so its functions (and its network
-        // access) go away now instead of lingering until Steam restarts.
+        // access) go away now instead of lingering until Steam restarts. Only the file that
+        // owns the env drops it (v1.8.2): deleting another manifest.lua from a second
+        // [lua].paths folder must not take the working one down.
         if (IsManifestLua(filePath)) {
             std::scoped_lock lock(g_luaMutex);
-            if (g_manifestEnvRef != LUA_NOREF) {
-                luaL_unref(g_lua_state, LUA_REGISTRYINDEX, g_manifestEnvRef);
-                g_manifestEnvRef = LUA_NOREF;
+            if (g_manifestOwner.empty() || SamePath(g_manifestOwner, filePath)) {
+                if (g_manifestEnvRef != LUA_NOREF) {
+                    luaL_unref(g_lua_state, LUA_REGISTRYINDEX, g_manifestEnvRef);
+                    g_manifestEnvRef = LUA_NOREF;
+                }
+                g_manifestOwner.clear();
+                g_hasManifestCodeFunc = false;
+                g_hasManifestCodeFuncEx = false;
+            } else {
+                LOG_WARN("manifest.lua removed ({}), but the one in use is {}: kept", filePath, g_manifestOwner);
             }
-            g_hasManifestCodeFunc = false;
-            g_hasManifestCodeFuncEx = false;
         }
     }
 
@@ -1184,12 +1319,22 @@ namespace LuaConfig{
 
             t_stagedOps = &stagedOps;
             std::string chunk, line;
-            // Only manifest.lua runs with the _ENV that holds http_get/http_post (v1.8.1).
+            // Only manifest.lua runs with the _ENV that holds http_get/http_post (v1.8.1). Each
+            // parse gets a fresh one, kept alive by a registry ref until AdoptManifestEnv.
             const bool isManifest = IsManifestLua(filePath);
+            int newEnvRef = LUA_NOREF;
+            if (isManifest) {
+                NewManifestEnv(L);
+                newEnvRef = luaL_ref(L, LUA_REGISTRYINDEX);
+            }
             const auto loadChunk = [&] {
-                const int rc = luaL_loadstring(L, chunk.c_str());
+                int rc;
+                {
+                    ScriptScope scope;   // compiling a huge chunk is script-sized work too
+                    rc = luaL_loadstring(L, chunk.c_str());
+                }
                 if (rc == LUA_OK && isManifest) {
-                    PushManifestEnv(L);
+                    lua_rawgeti(L, LUA_REGISTRYINDEX, newEnvRef);
                     lua_setupvalue(L, -2, 1);   // a main chunk's only upvalue is _ENV
                 }
                 return rc;
@@ -1205,13 +1350,15 @@ namespace LuaConfig{
             // than dropping the rest of the file (a first load applies what ran).
             int holdFrom = 0;           // line where the held chunk starts; 0 = not holding
             bool heldFailed = false;
+            bool chunkFailed = false;   // any chunk raised, held or not: decides the manifest env
             const auto runChunk = [&](int rc) {
                 if (rc == LUA_OK) {
-                    if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+                    if (ProtectedCall(L, 0, 0) != LUA_OK) {
                         [[maybe_unused]] const char* err = lua_tostring(L, -1);
                         LOG_WARN("{}:{}: {}", OSTPlatform::Encoding::PathToUtf8(path.filename()),
                                  holdFrom ? holdFrom : lineNo, err ? err : "unknown");
                         heldFailed = holdFrom != 0;
+                        chunkFailed = true;
                     }
                     chunk.clear();
                 } else if (rc == LUA_ERRSYNTAX) {
@@ -1222,6 +1369,7 @@ namespace LuaConfig{
                     lua_pop(L, 1);
                     chunk.clear();
                     heldFailed = holdFrom != 0;
+                    chunkFailed = true;
                 }
             };
             while (std::getline(file, line)) {
@@ -1259,6 +1407,8 @@ namespace LuaConfig{
             if (incomplete) {
                 LOG_WARN("{}: empty, ends mid-statement, or failed after a top-level local", OSTPlatform::Encoding::PathToUtf8(path.filename()));
             }
+            if (isManifest)
+                AdoptManifestEnv(L, newEnvRef, filePath, !incomplete && !chunkFailed);
 
             // Check for manifest code functions after parsing. Each flag is stored
             // once (not reset to false first) so a concurrent HasManifestCodeFunc*()
@@ -1405,6 +1555,16 @@ namespace LuaConfig{
                 UnloadFile(filePath);
             }
         }
+
+        // A manifest.lua with no addappid is never "tracked" above: drop its env here when
+        // its file is gone (a watcher overflow may have swallowed the deletion).
+        std::string owner;
+        {
+            std::scoped_lock lock(g_luaMutex);
+            owner = g_manifestOwner;
+        }
+        if (!owner.empty() && std::ranges::none_of(activeFiles, [&](const std::string& f) { return SamePath(f, owner); }))
+            UnloadFile(owner);
 
         for (const auto& filePath : orderedFiles) {
             ParseFile(filePath);

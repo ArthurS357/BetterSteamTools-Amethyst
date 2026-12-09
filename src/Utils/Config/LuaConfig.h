@@ -50,6 +50,10 @@ namespace LuaConfig{
     std::vector<std::string> MergeWatchDirs(const std::vector<std::string>& configured,
                                             const std::string& defaultDir);
 
+    // CPU one Lua call may use before it is stopped (default 5000 ms, HTTP time excluded).
+    // Only tests have a reason to change it.
+    void SetScriptBudgetMsForTesting(unsigned milliseconds);
+
     bool HasManifestCodeFunc();
     bool CallManifestFetchCode(uint64_t gid, uint64_t* outCode);
 

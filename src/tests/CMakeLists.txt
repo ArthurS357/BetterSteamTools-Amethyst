@@ -170,6 +170,7 @@ add_executable(AmethystToolTests
     rich_presence_logic_test.cpp
     ugc_logic_test.cpp
     luaconfig_concurrency_test.cpp
+    lua_limits_logic_test.cpp
     package_reconcile_logic_test.cpp
     index_rebuild_logic_test.cpp
     gate_skip_logic_test.cpp

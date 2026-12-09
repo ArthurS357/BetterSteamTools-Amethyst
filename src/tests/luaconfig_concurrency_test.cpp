@@ -63,7 +63,7 @@ namespace OSTPlatform::Http {
             g_httpCv.wait_for(lock, kLatchTimeout, [] { return g_httpReleased; });
         }
         Result result;
-        result.body = "777";
+        result.body = std::string_view(url) == "test://nul" ? std::string("a\0b", 3) : std::string("777");
         result.status = 200;
         result.ok = true;
         return result;
@@ -131,6 +131,7 @@ namespace {
         }
 
         void TearDown() override {
+            LuaConfig::SetScriptBudgetMsForTesting(5000);   // the default; tests shrink it
             std::error_code ec;
             fs::remove_all(dir_, ec);
         }
@@ -233,14 +234,14 @@ TEST_F(LuaConfigConcurrency, FailingStatementDoesNotBlockAReload) {
 // from under its owner here, which ASan would catch if the owner kept a pointer.
 TEST_F(LuaConfigConcurrency, ManifestCallbackRunsWhileAParseIsBlockedInHttp) {
     const std::string blocker = WriteLua("manifest.lua",
-        "function fetch_manifest_code(gid) collectgarbage() addappid(5009) return \"777\" end\n");
+        "function fetch_manifest_code(gid) for i = 1, 100000 do local _ = {i} end addappid(5009) return \"777\" end\n");
     LuaConfig::ParseFile(blocker);
     ASSERT_TRUE(LuaConfig::HasManifestCodeFunc());
 
     // The reload of the same manifest.lua is what parks in HTTP; the callback from its
     // previous version stays callable meanwhile.
     WriteLua("manifest.lua",
-        "function fetch_manifest_code(gid) collectgarbage() addappid(5009) return \"777\" end\n"
+        "function fetch_manifest_code(gid) for i = 1, 100000 do local _ = {i} end addappid(5009) return \"777\" end\n"
         "local function deep(n) if n == 0 then return 0 end return 1 + deep(n - 1) end "
         "deep(10000) http_get('test://block')\n"
         "addappid(5001)\n");
@@ -667,4 +668,167 @@ TEST_F(LuaConfigConcurrency, PackCannotStealHttpByPoisoningSharedBuiltins) {
     LuaConfig::ParseFile(restore);
     for (const auto& f : {poison, manifest, probe, restore})
         LuaConfig::UnloadFile(f);
+}
+
+// ── v1.8.2: sandbox limits ──────────────────────────────────────
+
+// S1: a script that never returns is stopped by the CPU budget, bare or inside pcall,
+// at load time or from a manifest callback, and Lua is usable right after.
+TEST_F(LuaConfigConcurrency, InfiniteLoopIsStoppedByTheCpuBudget) {
+    LuaConfig::SetScriptBudgetMsForTesting(200);
+    const auto start = std::chrono::steady_clock::now();
+    const std::string bare = WriteLua("spin.lua", "while true do end\n");
+    LuaConfig::ParseFile(bare);
+    const std::string guarded = WriteLua("spin_pcall.lua", "pcall(function() while true do end end)\n");
+    LuaConfig::ParseFile(guarded);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s) << "a loop outlived its budget";
+
+    LuaConfig::SetScriptBudgetMsForTesting(5000);
+    const std::string next = WriteLua("after_spin.lua", "addappid(9101)\n");
+    LuaConfig::ParseFile(next);
+    EXPECT_TRUE(LuaConfig::HasDepot(9101, false)) << "Lua stayed broken after a budget error";
+    for (const auto& f : {bare, guarded, next})
+        LuaConfig::UnloadFile(f);
+}
+
+TEST_F(LuaConfigConcurrency, ManifestCallbackThatSpinsIsStopped) {
+    const std::string manifest = WriteLua("manifest.lua",
+        "function fetch_manifest_code(gid) while true do end end\n");
+    LuaConfig::ParseFile(manifest);
+    ASSERT_TRUE(LuaConfig::HasManifestCodeFunc());
+
+    LuaConfig::SetScriptBudgetMsForTesting(200);
+    const auto start = std::chrono::steady_clock::now();
+    uint64_t code = 0;
+    EXPECT_FALSE(LuaConfig::CallManifestFetchCode(1, &code));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+    LuaConfig::UnloadFile(manifest);
+}
+
+// Time spent in HTTP is not script CPU: the deadline moves by as much as the call waited.
+TEST_F(LuaConfigConcurrency, TimeInHttpDoesNotCountAgainstTheBudget) {
+    LuaConfig::SetScriptBudgetMsForTesting(300);
+    const std::string manifest = WriteLua("manifest.lua",
+        "http_get('test://block')\n"
+        "for i = 1, 3000000 do end\n"
+        "addappid(9102)\n");
+    {
+        ParseParkedInHttp parse(manifest);
+        ASSERT_TRUE(parse.Parked());
+        std::this_thread::sleep_for(700ms);   // more than twice the budget
+    }
+    EXPECT_TRUE(LuaConfig::HasDepot(9102, false)) << "the wait in http_get was charged to the script";
+    LuaConfig::UnloadFile(manifest);
+}
+
+// S7: collectgarbage is gone (it could switch the collector off), and a script that
+// allocates past the cap gets a catchable "not enough memory" instead of Steam's heap.
+TEST_F(LuaConfigConcurrency, CollectgarbageIsGoneEverywhere) {
+    const std::string pack = WriteLua("nogc.lua",
+        "if collectgarbage == nil and _G.collectgarbage == nil then addappid(9201) end\n");
+    const std::string manifest = WriteLua("manifest.lua",
+        "if collectgarbage == nil then addappid(9202) end\n");
+    LuaConfig::ParseFile(pack);
+    LuaConfig::ParseFile(manifest);
+    EXPECT_TRUE(LuaConfig::HasDepot(9201, false));
+    EXPECT_TRUE(LuaConfig::HasDepot(9202, false));
+    LuaConfig::UnloadFile(pack);
+    LuaConfig::UnloadFile(manifest);
+}
+
+TEST_F(LuaConfigConcurrency, MemoryHogHitsTheCapAndIsCaught) {
+    const std::string pack = WriteLua("hog.lua",
+        "local ok, err = pcall(function() local t = {} for i = 1, 4096 do t[i] = string.rep('x', 1048576) end end)\n"
+        "if not ok and tostring(err):find('memory') then addappid(9203) end\n"
+        "addappid(9204)\n");           // Lua still works after the failed allocation
+    LuaConfig::ParseFile(pack);
+    EXPECT_TRUE(LuaConfig::HasDepot(9203, false)) << "the 128 MB cap did not stop the allocation";
+    EXPECT_TRUE(LuaConfig::HasDepot(9204, false));
+    LuaConfig::UnloadFile(pack);
+}
+
+// S3: every parse of manifest.lua starts from a clean _ENV.
+TEST_F(LuaConfigConcurrency, ReloadDropsWhatManifestNoLongerDefines) {
+    const std::string manifest = WriteLua("manifest.lua",
+        "function fetch_manifest_code(gid) return '1' end\n"
+        "function fetch_manifest_code_ex(a, d, gid) return '2' end\n"
+        "kept_global = 5\n");
+    LuaConfig::ParseFile(manifest);
+    ASSERT_TRUE(LuaConfig::HasManifestCodeFunc());
+    ASSERT_TRUE(LuaConfig::HasManifestCodeFuncEx());
+
+    WriteLua("manifest.lua",
+        "function fetch_manifest_code(gid) return '1' end\n"
+        "if kept_global == nil then addappid(9301) end\n");
+    LuaConfig::ParseFile(manifest);
+    EXPECT_TRUE(LuaConfig::HasManifestCodeFunc());
+    EXPECT_FALSE(LuaConfig::HasManifestCodeFuncEx()) << "a function removed from manifest.lua survived the reload";
+    EXPECT_TRUE(LuaConfig::HasDepot(9301, false)) << "a global of the previous version persisted";
+    LuaConfig::UnloadFile(manifest);
+}
+
+// A reload with an error keeps the previous version working (env, functions, callbacks).
+TEST_F(LuaConfigConcurrency, ReloadWithAnErrorKeepsThePreviousManifest) {
+    const std::string manifest = WriteLua("manifest.lua",
+        "function fetch_manifest_code(gid) return '1' end\n");
+    LuaConfig::ParseFile(manifest);
+    ASSERT_TRUE(LuaConfig::HasManifestCodeFunc());
+
+    WriteLua("manifest.lua",
+        "function fetch_manifest_code_ex(a, d, gid) return '2' end\n"
+        "error('boom')\n");
+    LuaConfig::ParseFile(manifest);
+    EXPECT_TRUE(LuaConfig::HasManifestCodeFunc()) << "a failed reload replaced the working env";
+    EXPECT_FALSE(LuaConfig::HasManifestCodeFuncEx()) << "half of a failed reload leaked in";
+
+    // The next clean parse replaces it.
+    WriteLua("manifest.lua", "function fetch_manifest_code_ex(a, d, gid) return '2' end\n");
+    LuaConfig::ParseFile(manifest);
+    EXPECT_FALSE(LuaConfig::HasManifestCodeFunc());
+    EXPECT_TRUE(LuaConfig::HasManifestCodeFuncEx());
+    LuaConfig::UnloadFile(manifest);
+}
+
+// S10: only the manifest.lua that owns the env can take it down.
+TEST_F(LuaConfigConcurrency, DeletingAnotherManifestLuaKeepsTheOwnersEnv) {
+    fs::create_directories(dir_ / "a");
+    fs::create_directories(dir_ / "b");
+    const std::string a = WriteLua("a/manifest.lua", "function fetch_manifest_code(gid) return '1' end\n");
+    const std::string b = WriteLua("b/manifest.lua", "function fetch_manifest_code_ex(a, d, gid) return '2' end\n");
+    LuaConfig::ParseFile(a);
+    LuaConfig::ParseFile(b);   // parsed last: owns the env
+    ASSERT_TRUE(LuaConfig::HasManifestCodeFuncEx());
+
+    LuaConfig::UnloadFile(a);
+    EXPECT_TRUE(LuaConfig::HasManifestCodeFuncEx()) << "deleting a non-owner manifest.lua dropped the owner's env";
+    LuaConfig::UnloadFile(b);
+    EXPECT_FALSE(LuaConfig::HasManifestCodeFuncEx());
+}
+
+// S6 (Lua side): a body with a NUL byte reaches the script whole.
+TEST_F(LuaConfigConcurrency, HttpBodyWithNulReachesTheScriptWhole) {
+    const std::string manifest = WriteLua("manifest.lua",
+        "local body, status = http_get('test://nul')\n"
+        "if #body == 3 and body:byte(2) == 0 then addappid(9401) end\n");
+    LuaConfig::ParseFile(manifest);
+    EXPECT_TRUE(LuaConfig::HasDepot(9401, false)) << "the body was cut at the NUL";
+    LuaConfig::UnloadFile(manifest);
+}
+
+// S9 + H3: only a 64-hex-digit key is stored; the depot is added either way; errors say why.
+TEST_F(LuaConfigConcurrency, AddappidKeepsOnlyAValidHexKey) {
+    const std::string pack = WriteLua("keys.lua",
+        "addappid(9501, 1, string.rep('g', 64))\n"          // 64 chars, not hex
+        "addappid(9502, 1, string.rep('ab', 32))\n"         // valid
+        "addappid(9503, 1, string.rep('a', 63))\n"          // wrong length
+        "local ok, err = pcall(addappid)\n"
+        "if not ok and tostring(err):find('addappid requires') then addappid(9504) end\n");
+    LuaConfig::ParseFile(pack);
+    for (AppId_t id : {9501u, 9502u, 9503u})
+        EXPECT_TRUE(LuaConfig::HasDepot(id, false)) << id;
+    EXPECT_TRUE(LuaConfig::GetDecryptionKey(9501).empty());
+    EXPECT_EQ(LuaConfig::GetDecryptionKey(9502).size(), 32u);
+    EXPECT_TRUE(LuaConfig::GetDecryptionKey(9503).empty());
+    EXPECT_TRUE(LuaConfig::HasDepot(9504, false)) << "the error message is empty or unhelpful";
+    LuaConfig::UnloadFile(pack);
 }
