@@ -41,15 +41,10 @@ namespace {
         bool remoteRevalidate = true;
         // Empty = OSTPlatform::Http::kDefaultUserAgent ("OpenSteamTool/1.0").
         std::string httpUserAgent;
-        // Privacy/independence defaults (Amethyst fork): both OFF by default.
+        // Privacy/independence default (Amethyst fork): OFF.
         //  - statsEnableApi: when true, queries https://stats.opensteamtool.com/{appid}
         //    (upstream telemetry that reveals which apps are launched). Opt-in only.
-        //  - updateEnabled: legacy self-update flag; still parsed from the TOML for
-        //    backward compatibility but has no effect — the self-update code path is
-        //    compiled out entirely unless built with OST_ENABLE_AUTOUPDATE defined
-        //    (see dllmain.cpp).
         bool statsEnableApi = false;
-        bool updateEnabled = false;
         std::vector<InjectDll> injectDlls;
         CloudSettings cloud;
         // Empty = ManifestCache disabled entirely (no request ever made).
@@ -105,7 +100,6 @@ namespace {
         remoteRevalidate       = snapshot.remoteRevalidate;
         httpUserAgent          = snapshot.httpUserAgent;
         statsEnableApi         = snapshot.statsEnableApi;
-        updateEnabled          = snapshot.updateEnabled;
         injectDlls             = snapshot.injectDlls;
         cloudEnabled           = snapshot.cloud.enabled;
         cloudLibrary           = snapshot.cloud.library;
@@ -243,12 +237,8 @@ namespace {
                 }
             }
 
-            // [update]
-            if (auto update = tbl["update"].as_table()) {
-                if (auto val = (*update)["enabled"].value<bool>()) {
-                    snapshot.updateEnabled = *val;
-                }
-            }
+            // [update] (self-update, removed in v1.8.2) is not read: an old config that still
+            // has the table loads as before.
 
             // [[inject]]
             if (auto arr = tbl["inject"].as_array()) {
@@ -408,11 +398,6 @@ namespace {
     bool GetStatsEnableApi() {
         std::lock_guard lock(g_mutex);
         return statsEnableApi;
-    }
-
-    bool GetUpdateEnabled() {
-        std::lock_guard lock(g_mutex);
-        return updateEnabled;
     }
 
     CloudSettings GetCloudSettings() {

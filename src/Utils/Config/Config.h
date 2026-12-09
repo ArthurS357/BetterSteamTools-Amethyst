@@ -71,7 +71,6 @@ namespace Config {
     CacheSettings GetCacheSettings();
     DonateSettings GetDonateSettings();
     bool GetStatsEnableApi();
-    bool GetUpdateEnabled();
     bool GetCompatDenuvoAliases();
     bool GetShadowRecord();
     bool GetShadowAutoMigrate();
@@ -117,9 +116,6 @@ namespace Config {
 
     // [stats]
     inline bool statsEnableApi = true;
-
-    // [update] - self-update check on startup (staged for next Steam launch).
-    inline bool updateEnabled = true;
 
     // [[inject]] - optional DLL injection into matching game processes.
     inline std::vector<InjectDll> injectDlls;

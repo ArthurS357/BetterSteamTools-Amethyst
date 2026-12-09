@@ -150,7 +150,6 @@ add_library(AmethystTool SHARED
     Utils/SteamMetadata/ManifestUrlLogic.cpp
     Utils/SteamMetadata/ManifestDonor.cpp
     Utils/SteamMetadata/ManifestDonorLogic.cpp
-    Utils/SteamMetadata/Mirror.cpp
     Utils/SteamMetadata/PatternLoader.cpp
     Utils/SteamMetadata/PatternRecorder.cpp
     Utils/SteamMetadata/RemoteToml.cpp
@@ -160,7 +159,6 @@ add_library(AmethystTool SHARED
     Utils/Tokeer/TokeerBridge.cpp
     Utils/Tokeer/TokeerParsing.cpp
     Utils/Tokeer/TokeerUri.cpp
-    Utils/Update/AppUpdater.cpp
 
     # Pipe subsystem: generic handshake registry + ProcessInspector core, plus
     # self-contained features that own their primitives.

@@ -173,6 +173,7 @@ add_executable(AmethystToolTests
     lua_limits_logic_test.cpp
     http_logic_test.cpp
     directory_watch_test.cpp
+    legacy_update_table_test.cpp
     package_reconcile_logic_test.cpp
     index_rebuild_logic_test.cpp
     gate_skip_logic_test.cpp

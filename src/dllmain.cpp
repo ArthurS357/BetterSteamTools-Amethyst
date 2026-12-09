@@ -11,8 +11,6 @@
 #include "Utils/SteamMetadata/PatternLoader.h"
 #include "Utils/SteamMetadata/SteamDiagnostics.h"
 #include "Utils/Tokeer/TokeerBridge.h"
-#include "Utils/Update/AppUpdater.h"
-#include "OSTPlatform/include/Dialog.h"
 #include "OSTPlatform/include/DynamicLibrary.h"
 #include "OSTPlatform/include/Encoding.h"
 #include "OSTPlatform/include/Thread.h"
@@ -197,40 +195,8 @@ static uint32_t InitThread(OSTPlatform::DynamicLibrary::ModuleHandle selfModule)
     LOG_INFO("OST_TOKEER_URL unset; amethysttool:// protocol handler not registered");
 #endif
 
-    // Self-update — DISABLED BY DEFAULT in the Amethyst fork (compiled out).
-    //
-    // The original path downloaded a replacement DLL and overwrote OpenSteamTool.dll
-    // in place, then restarted Steam. Integrity was checked only against a SHA-256
-    // fetched from the same channel that served the DLL, so whoever controlled a
-    // mirror controlled the code that runs on the user's machine (RCE), and the fork
-    // stayed tethered to the upstream project's infrastructure. Disabled endpoints
-    // (see Utils/SteamMetadata/Mirror.cpp):
-    //   - raw.githubusercontent.com/madoiscool/BetterSteamTools@updates/*
-    //   - cdn.jsdelivr.net/gh/madoiscool/BetterSteamTools@updates/*
-    //   - git.lua.tools/luatools/BetterSteamTools/.../updates/*
-    //
-    // Define OST_ENABLE_AUTOUPDATE at build time to restore the old behaviour.
-#if defined(OST_ENABLE_AUTOUPDATE)
-    if (Config::GetUpdateEnabled()) {
-        OSTPlatform::Thread::StartDetached([] () -> uint32_t {
-            const std::string self = std::string(SteamInstallPath) + "\\AmethystTool.dll";
-            AppUpdater::CleanupStagedBackup(self);
-
-            const AppUpdater::CheckResult upd = AppUpdater::Check();
-            if (!upd.updateAvailable) return 0;
-            if (!AppUpdater::DownloadAndStage(upd, self)) return 0;
-
-            const bool restart = OSTPlatform::Dialog::ShowConfirm(
-                "AmethystTool Updated!",
-                upd.oldVersion + " -> " + upd.newVersion +
-                "\n\nRestart Steam now to apply?");
-            if (restart) AppUpdater::RestartSteam();
-            return 0;
-        });
-    }
-#endif
-    // (When OST_ENABLE_AUTOUPDATE is undefined, Config::GetUpdateEnabled() is still
-    //  parsed from the TOML for compatibility but has no effect — no self-update.)
+    // There is no self-update (removed in v1.8.2; it had been compiled out since the fork).
+    // An [update] table in amethysttool.toml is ignored.
 
     LOG_INFO("AmethystTool init complete");
     return 0;
