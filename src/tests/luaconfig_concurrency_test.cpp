@@ -832,3 +832,65 @@ TEST_F(LuaConfigConcurrency, AddappidKeepsOnlyAValidHexKey) {
     EXPECT_TRUE(LuaConfig::HasDepot(9504, false)) << "the error message is empty or unhelpful";
     LuaConfig::UnloadFile(pack);
 }
+
+// Review H1: Lua runs finalizers with hooks off, so a looping __gc would outlive the CPU
+// budget. setmetatable refuses it; every other metatable still works.
+TEST_F(LuaConfigConcurrency, GcFinalizerIsRefusedAndOtherMetatablesWork) {
+    LuaConfig::SetScriptBudgetMsForTesting(300);
+    const auto start = std::chrono::steady_clock::now();
+    const std::string pack = WriteLua("gc.lua",
+        "ok, err = pcall(setmetatable, {}, {__gc = function() while true do end end})\n"
+        "for i = 1, 200 do local _ = {i} end\n"
+        "if not ok and tostring(err):find('__gc') then addappid(9801) end\n"
+        "t = setmetatable({}, {__index = function() return 9802 end})\n"
+        "addappid(t.x)\n");
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s) << "a __gc loop held Lua";
+    EXPECT_TRUE(LuaConfig::HasDepot(9801, false)) << "__gc was accepted";
+    EXPECT_TRUE(LuaConfig::HasDepot(9802, false)) << "setmetatable no longer works";
+    LuaConfig::UnloadFile(pack);
+}
+
+// Review M4: a file that runs out of budget is incomplete, so a reload keeps the old
+// version instead of committing the lines before the cut.
+TEST_F(LuaConfigConcurrency, ReloadThatRunsOutOfBudgetKeepsThePreviousVersion) {
+    const std::string file = WriteLua("budget.lua", "addappid(9701)\n");
+    LuaConfig::ParseFile(file);
+
+    LuaConfig::SetScriptBudgetMsForTesting(200);
+    WriteLua("budget.lua", "addappid(9702)\nwhile true do end\naddappid(9703)\n");
+    LuaConfig::ParseFile(file);
+
+    EXPECT_TRUE(LuaConfig::HasDepot(9701, false));
+    EXPECT_FALSE(LuaConfig::HasDepot(9702, false)) << "a partial parse was committed";
+    EXPECT_FALSE(LuaConfig::HasDepot(9703, false));
+    LuaConfig::UnloadFile(file);
+}
+
+// Review M3: the staged operation list sits outside the Lua allocator, so it has its own
+// cap; going past it makes the file incomplete.
+TEST_F(LuaConfigConcurrency, TooManyConfigOperationsInOneFileKeepThePreviousVersion) {
+    const std::string file = WriteLua("flood.lua", "addappid(9601)\n");
+    LuaConfig::ParseFile(file);
+
+    WriteLua("flood.lua", "for i = 1, 1200000 do addappid(9602) end\n");
+    LuaConfig::ParseFile(file);
+
+    EXPECT_TRUE(LuaConfig::HasDepot(9601, false));
+    EXPECT_FALSE(LuaConfig::HasDepot(9602, false)) << "the flood was committed";
+    LuaConfig::UnloadFile(file);
+}
+
+// Review L5: a doubled separator (a [lua].paths entry ending in a slash) is the same file.
+TEST_F(LuaConfigConcurrency, OwnerManifestIsRecognizedThroughADoubledSeparator) {
+    const std::string manifest = WriteLua("manifest.lua", "function fetch_manifest_code(gid) return '1' end\n");
+    LuaConfig::ParseFile(manifest);
+    ASSERT_TRUE(LuaConfig::HasManifestCodeFunc());
+
+    std::string doubled = manifest;
+    const auto sep = doubled.find_last_of("/\\");
+    ASSERT_NE(sep, std::string::npos);
+    doubled.insert(sep, 1, doubled[sep]);
+    LuaConfig::UnloadFile(doubled);
+    EXPECT_FALSE(LuaConfig::HasManifestCodeFunc()) << "the owner was not recognized";
+}

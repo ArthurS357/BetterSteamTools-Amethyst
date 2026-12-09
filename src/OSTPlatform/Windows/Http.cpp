@@ -182,9 +182,9 @@ Result Execute(const wchar_t* method,
             OSTP_LOG_WARN("{} - WinHttpQueryHeaders(status) failed (error={})", url ? url : "", GetLastError());
         }
 
-        // Two ways to stop before the body is whole: it outgrew maxBodyBytes, or the read took
-        // longer than kTotalReadBudget. Either leaves ok false (v1.8.2): a cut body must not
-        // pass for a complete one.
+        // Any way to stop before the body is whole (it outgrew maxBodyBytes, the read took
+        // longer than kTotalReadBudget, or a read failed) leaves ok false (v1.8.2): a cut
+        // body must not pass for a complete one.
         bool truncated = false;
         const auto readStart = std::chrono::steady_clock::now();
         DWORD avail = 0;
@@ -197,6 +197,7 @@ Result Execute(const wchar_t* method,
             }
             if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
                 OSTP_LOG_WARN("{} - WinHttpQueryDataAvailable failed (error={})", url ? url : "", GetLastError());
+                truncated = true;
                 break;
             }
             if (!avail) break;
@@ -209,6 +210,7 @@ Result Execute(const wchar_t* method,
                 OSTP_LOG_WARN("{} - WinHttpReadData(size={}) failed (error={})",
                               url ? url : "", want, GetLastError());
                 r.body.resize(off);
+                truncated = true;
                 break;
             }
             r.body.resize(off + read);

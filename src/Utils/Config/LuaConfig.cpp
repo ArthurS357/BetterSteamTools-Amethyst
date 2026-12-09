@@ -92,6 +92,7 @@ namespace LuaConfig{
     //    pushes the deadline out by the time spent there. Past the deadline the hook fires on
     //    every instruction, so a loop wrapped in pcall cannot swallow the error and go on.
     //    Not interruptible: one long C function (string.rep, a pathological pattern).
+    //    __gc is refused for the same reason: Lua runs finalizers with hooks off.
     //  * Memory: LimitedAlloc below; see LuaLimits::kMemoryCap / kHostHeadroom.
     using LuaClock = std::chrono::steady_clock;
     static constexpr int kHookStep = 10000;
@@ -99,12 +100,18 @@ namespace LuaConfig{
     static thread_local LuaClock::time_point t_deadline = LuaClock::time_point::max();
     // True while Lua runs script code (lua_pcall / luaL_loadstring); false for our own API calls.
     static thread_local bool t_inScript = false;
+    // Set when this LuaCall ran out of CPU budget or staged too many config operations:
+    // ParseFile then stops and counts the file as incomplete (a reload keeps the old version).
+    static thread_local bool t_overBudget = false;
+    static constexpr std::size_t kMaxStagedOps = 1u << 20;
     static LuaLimits::MemoryBudget g_luaMemory{LuaLimits::kMemoryCap, LuaLimits::kHostHeadroom};
 
-    // Sets this thread's deadline for the life of one LuaCall. A member of LuaCall declared
-    // before the coroutine, so the deadline already exists when lua_newthread can run a __gc.
+    // Sets this thread's deadline for the life of one LuaCall.
     struct CallDeadline {
-        CallDeadline() { t_deadline = LuaClock::now() + std::chrono::milliseconds(g_scriptBudgetMs.load()); }
+        CallDeadline() {
+            t_overBudget = false;
+            t_deadline = LuaClock::now() + std::chrono::milliseconds(g_scriptBudgetMs.load());
+        }
         ~CallDeadline() { t_deadline = LuaClock::time_point::max(); }
         CallDeadline(const CallDeadline&) = delete;
         CallDeadline& operator=(const CallDeadline&) = delete;
@@ -116,8 +123,7 @@ namespace LuaConfig{
     // the other caller push onto a frame that is still in use. g_lua_state itself
     // only anchors these coroutines: no chunk or callback is ever pcall'd on it, so an
     // error raised on a coroutine has no main-thread errorJmp to longjmp across threads
-    // to. (A script's __gc finalizer is the one thing Lua may run there, when GC fires
-    // inside lua_newthread; it is protected and stack-balanced.)
+    // to. (Scripts cannot set __gc: see SafeSetmetatable.)
     class LuaCall {
     public:
         LuaCall()
@@ -165,6 +171,7 @@ namespace LuaConfig{
                 lua_sethook(L, ScriptBudgetHook, LUA_MASKCOUNT, kHookStep);
             return;
         }
+        t_overBudget = true;
         lua_sethook(L, ScriptBudgetHook, LUA_MASKCOUNT, 1);
         luaL_error(L, "script exceeded its CPU budget");
     }
@@ -202,14 +209,19 @@ namespace LuaConfig{
         return grown;
     }
 
-    // The same file spelled with another case or slash: the startup scan and the watcher
-    // build their paths separately.
+    // The same file spelled with another case, slash or a doubled separator: the startup
+    // scan and the watcher build their paths separately.
     static bool SamePath(const std::string& a, const std::string& b) {
-        const auto fold = [](char c) {
-            return c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const auto fold = [](const std::string& p) {
+            std::string o;
+            for (char c : p) {
+                c = c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (c != '\\' || o.empty() || o.back() != '\\')
+                    o += c;
+            }
+            return o;
         };
-        return a.size() == b.size() &&
-               std::ranges::equal(a, b, [&](char x, char y) { return fold(x) == fold(y); });
+        return fold(a) == fold(b);
     }
 
     // Raw on purpose, for lookups made outside lua_pcall: a script can replace _G's
@@ -279,7 +291,12 @@ namespace LuaConfig{
     template <class Op>
     static void ApplyConfigOp(Op op) {
         if (t_stagedOps) {
-            t_stagedOps->emplace_back(std::move(op));
+            // The staged list lives outside LimitedAlloc: bound it, or addappid in a loop
+            // would grow the host heap for the whole CPU budget.
+            if (t_stagedOps->size() >= kMaxStagedOps)
+                t_overBudget = true;
+            else
+                t_stagedOps->emplace_back(std::move(op));
             return;
         }
         std::unique_lock lock(g_stateMutex);
@@ -810,6 +827,26 @@ namespace LuaConfig{
         }
     }
 
+    // setmetatable, refusing a metatable that has __gc. Lua runs finalizers with hooks off
+    // (lgc.c, GCTM), so a `__gc` that loops would hold g_luaMutex past the CPU budget and
+    // spend the host's memory headroom. Without `debug`, setmetatable is the only way to
+    // give an object a finalizer, and __gc only counts if the metatable has it right then.
+    // Upvalue 1 is the original setmetatable.
+    static int SafeSetmetatable(lua_State* L) {
+        if (lua_istable(L, 2)) {
+            lua_pushliteral(L, "__gc");
+            const int t = lua_rawget(L, 2);
+            lua_pop(L, 1);
+            if (t != LUA_TNIL)
+                return luaL_error(L, "__gc metamethods are not allowed");
+        }
+        const int nargs = lua_gettop(L);
+        lua_pushvalue(L, lua_upvalueindex(1));
+        lua_insert(L, 1);
+        lua_call(L, nargs, LUA_MULTRET);
+        return lua_gettop(L);
+    }
+
     // Audit M1. Must run before any script: it copies what Initialize installed.
     //  - manifest.lua's fallback: a copy of _G where each library table is itself a copy
     //    and _G still means the real _G. Case variants (addAppId) resolve as in _G.
@@ -861,7 +898,11 @@ namespace LuaConfig{
         g_lua_state = lua_newstate(LimitedAlloc, &g_luaMemory, luaL_makeseed(nullptr));
         if (!g_lua_state)
             return false;
-        lua_atpanic(g_lua_state, [](lua_State*) { return 0; });
+        lua_atpanic(g_lua_state, [](lua_State* L) {
+            [[maybe_unused]] const char* msg = lua_tostring(L, -1);
+            LOG_WARN("Lua panic (unprotected error): {}", msg ? msg : "unknown");
+            return 0;
+        });
         // Sandbox (v1.8.0): .lua files are untrusted and run inside steam.exe, so only
         // libraries with no reach outside the interpreter are opened. No package
         // (loadlib/require load DLLs), os (processes, files), io or debug.
@@ -884,6 +925,9 @@ namespace LuaConfig{
             lua_pushnil(g_lua_state);
             lua_setglobal(g_lua_state, name);
         }
+        lua_getglobal(g_lua_state, "setmetatable");
+        lua_pushcclosure(g_lua_state, SafeSetmetatable, 1);
+        lua_setglobal(g_lua_state, "setmetatable");
 
         // Set up case-insensitive global lookup via __index on _G's metatable.
         lua_getglobal(g_lua_state, "_G");
@@ -1388,8 +1432,9 @@ namespace LuaConfig{
                     continue;
                 }
                 runChunk(rc);
+                if (t_overBudget) break;   // every later chunk would fail on its first instruction
             }
-            if (holdFrom) {
+            if (holdFrom && !t_overBudget) {
                 lua_settop(L, 0);
                 const int rc = loadChunk();
                 if (rc == LUA_ERRSYNTAX) {
@@ -1403,9 +1448,9 @@ namespace LuaConfig{
             lua_settop(L, 0);
 
             // Zero lines counts: truncating is the first step of a non-atomic save.
-            incomplete = lineNo == 0 || !chunk.empty() || heldFailed || file.bad();
+            incomplete = lineNo == 0 || !chunk.empty() || heldFailed || file.bad() || t_overBudget;
             if (incomplete) {
-                LOG_WARN("{}: empty, ends mid-statement, or failed after a top-level local", OSTPlatform::Encoding::PathToUtf8(path.filename()));
+                LOG_WARN("{}: empty, ends mid-statement, failed after a top-level local, or over its budget", OSTPlatform::Encoding::PathToUtf8(path.filename()));
             }
             if (isManifest)
                 AdoptManifestEnv(L, newEnvRef, filePath, !incomplete && !chunkFailed);
