@@ -445,8 +445,12 @@ namespace LuaConfig{
 
     OST_NOINLINE static void WarnSkippedHeader() {
         // The entry is not logged: header values can hold credentials.
-        LOG_WARN("http_get/http_post: skipped a header whose key or value is not a string");
+        LOG_WARN("http_get/http_post: skipped a header whose key or value is not a string or holds a NUL");
     }
+
+    // All header lines of one request together. Each entry copies the lines so far, so the
+    // cap also bounds that copying, which runs in C where the CPU budget cannot stop it.
+    constexpr size_t kMaxHeaderBytes = 64 * 1024;
 
     // Pushes the {key=val, ...} table at stack index idx as one Lua string of "Key: Val\r\n"
     // lines and returns it; returns null, pushing nothing, if there is no table. The string
@@ -457,10 +461,18 @@ namespace LuaConfig{
         const int acc = lua_gettop(L);
         lua_pushnil(L);
         while (lua_next(L, idx)) {              // acc, key, value
-            // A number key would be converted in place by lua_concat and break lua_next.
-            // Number values are fine ("Content-Length": 5); lua_concat converts its copy.
-            // A malformed entry costs that header, not Steam.
-            if (lua_type(L, -2) == LUA_TSTRING && lua_isstring(L, -1)) {
+            // A number key would be converted in place by lua_tolstring and break lua_next.
+            // Number values are fine ("Content-Length": 5): the value is lua_next's copy.
+            // A malformed entry (or one with a NUL, which would cut the lines short) costs
+            // that header, not Steam.
+            size_t keyLen = 0, valLen = 0;
+            const char* key = lua_type(L, -2) == LUA_TSTRING ? lua_tolstring(L, -2, &keyLen) : nullptr;
+            const char* val = key && lua_isstring(L, -1) ? lua_tolstring(L, -1, &valLen) : nullptr;
+            if (val && !std::memchr(key, 0, keyLen) && !std::memchr(val, 0, valLen)) {
+                if (lua_rawlen(L, acc) + keyLen + valLen + 4 > kMaxHeaderBytes) {
+                    luaL_error(L, "headers exceed %d bytes", static_cast<int>(kMaxHeaderBytes));
+                    return nullptr;             // not reached: luaL_error does not return
+                }
                 lua_pushvalue(L, acc);
                 lua_pushvalue(L, -3);
                 lua_pushliteral(L, ": ");
@@ -968,6 +980,14 @@ namespace LuaConfig{
         return status != LUA_OK && status != LUA_YIELD;
     }
 
+    // Calls the original library function (upvalue 1) with this call's arguments.
+    static int CallOriginal(lua_State* L) {
+        lua_pushvalue(L, lua_upvalueindex(1));
+        lua_insert(L, 1);
+        lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
+        return lua_gettop(L);
+    }
+
     // coroutine.close. Upvalue 1 is the original.
     static int GuardedCoroutineClose(lua_State* L) {
         lua_State* co = lua_tothread(L, 1);
@@ -976,16 +996,29 @@ namespace LuaConfig{
             lua_pushliteral(L, "cannot close a coroutine that died of an error");
             return 2;
         }
-        lua_pushvalue(L, lua_upvalueindex(1));
-        lua_insert(L, 1);
-        lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
-        return lua_gettop(L);
+        return CallOriginal(L);
+    }
+
+    // coroutine.resume. Upvalue 1 is the original. Resuming a dead coroutine makes lua_resume
+    // allocate its error message on that coroutine; out of memory there, luaD_throw finds no
+    // handler on it and luaE_resetthread runs its pending __close handlers with hooks off. So
+    // the same answer is given here, without touching the coroutine.
+    static int GuardedCoroutineResume(lua_State* L) {
+        lua_State* co = lua_tothread(L, 1);
+        if (co && DiedOfError(co)) {
+            lua_pushboolean(L, 0);
+            lua_pushliteral(L, "cannot resume dead coroutine");
+            return 2;
+        }
+        return CallOriginal(L);
     }
 
     // The function coroutine.wrap returns: lcorolib's auxwrap without the lua_closethread.
     // Upvalue 1 is the coroutine.
     static int GuardedWrapCall(lua_State* L) {
         lua_State* co = lua_tothread(L, lua_upvalueindex(1));
+        if (DiedOfError(co))                // see GuardedCoroutineResume
+            return luaL_error(L, "cannot resume dead coroutine");
         const int narg = lua_gettop(L);
         if (!lua_checkstack(co, narg))
             return luaL_error(L, "too many arguments to resume");
@@ -1098,11 +1131,15 @@ namespace LuaConfig{
         lua_getglobal(g_lua_state, "setmetatable");
         lua_pushcclosure(g_lua_state, SafeSetmetatable, 1);
         lua_setglobal(g_lua_state, "setmetatable");
-        // v1.8.3: coroutine.close/wrap never close a coroutine that died of an error.
+        // v1.8.3: coroutine.close/resume/wrap never close or resume a coroutine that died of
+        // an error.
         lua_getglobal(g_lua_state, LUA_COLIBNAME);
         lua_getfield(g_lua_state, -1, "close");
         lua_pushcclosure(g_lua_state, GuardedCoroutineClose, 1);
         lua_setfield(g_lua_state, -2, "close");
+        lua_getfield(g_lua_state, -1, "resume");
+        lua_pushcclosure(g_lua_state, GuardedCoroutineResume, 1);
+        lua_setfield(g_lua_state, -2, "resume");
         lua_pushcfunction(g_lua_state, GuardedCoroutineWrap);
         lua_setfield(g_lua_state, -2, "wrap");
         lua_pop(g_lua_state, 1);

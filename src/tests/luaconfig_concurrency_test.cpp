@@ -286,7 +286,8 @@ TEST_F(LuaConfigConcurrency, ManifestCallbackRunsWhileAParseIsBlockedInHttp) {
 // A table value used to reach std::string as a null pointer and take Steam down.
 TEST_F(LuaConfigConcurrency, MalformedHttpHeadersAreSkippedAndValidOnesKept) {
     const std::string file = WriteLua("manifest.lua",
-        "http_get('test://ok', {Accept='json', ['X-Count']=5, nested={}, flag=true, [1]='array'})\n"
+        "http_get('test://ok', {Accept='json', ['X-Count']=5, nested={}, flag=true, [1]='array',"
+        " ['X-Nul']='a\\0b'})\n"
         "addappid(7001)\n");
     LuaConfig::ParseFile(file);
 
@@ -302,6 +303,20 @@ TEST_F(LuaConfigConcurrency, MalformedHttpHeadersAreSkippedAndValidOnesKept) {
     EXPECT_EQ(headers.find(L"nested"), std::wstring::npos);
     EXPECT_EQ(headers.find(L"flag"), std::wstring::npos);
     EXPECT_EQ(headers.find(L"array"), std::wstring::npos);
+    EXPECT_EQ(headers.find(L"X-Nul"), std::wstring::npos) << "a header with a NUL was sent";
+}
+
+// v1.8.3: building the header lines copies them once per entry, in C where the CPU budget
+// cannot stop it, so their total is capped; past it the call raises before any request.
+TEST_F(LuaConfigConcurrency, OversizedHttpHeadersRaiseBeforeTheRequest) {
+    const int callsBefore = g_httpCalls.load();
+    const std::string file = WriteLua("manifest.lua",
+        "local ok, err = pcall(http_get, 'test://ok', {Big=string.rep('a', 70000)})\n"
+        "if not ok and tostring(err):find('headers exceed') then addappid(7011) end\n");
+    LuaConfig::ParseFile(file);
+
+    EXPECT_TRUE(LuaConfig::HasDepot(7011, false)) << "oversized headers did not raise";
+    EXPECT_EQ(g_httpCalls.load(), callsBefore) << "the request was sent anyway";
 }
 
 // A raising __index on _G used to reach the lookups made outside lua_pcall, which
@@ -965,11 +980,19 @@ TEST_F(LuaConfigConcurrency, CloseHandlersCannotEscapeTheBudgetThroughCoroutines
         "f = coroutine.wrap(function(a) local b = coroutine.yield(a + 1) return b * 2 end)\n"
         "if f(1) == 2 and f(4581) == 9162 then addappid(9162) end\n"
         "ok, err = pcall(coroutine.wrap(function() error('wrapped') end))\n"
-        "if not ok and tostring(err):find('wrapped') then addappid(9163) end\n");
+        "if not ok and tostring(err):find('wrapped') then addappid(9163) end\n"
+        "co = coroutine.create(function() error('x') end) coroutine.resume(co)\n"
+        "ok, err = coroutine.resume(co)\n"
+        "if not ok and tostring(err):find('dead coroutine') then addappid(9164) end\n"
+        "g = coroutine.wrap(function() error('y') end) pcall(g)\n"
+        "ok, err = pcall(g)\n"
+        "if not ok and tostring(err):find('dead coroutine') then addappid(9165) end\n");
     LuaConfig::ParseFile(plain);
     EXPECT_TRUE(LuaConfig::HasDepot(9161, false)) << "setmetatable accepted __close";
     EXPECT_TRUE(LuaConfig::HasDepot(9162, false)) << "coroutine.wrap no longer resumes and yields";
     EXPECT_TRUE(LuaConfig::HasDepot(9163, false)) << "coroutine.wrap lost the error";
+    EXPECT_TRUE(LuaConfig::HasDepot(9164, false)) << "coroutine.resume of a dead coroutine changed";
+    EXPECT_TRUE(LuaConfig::HasDepot(9165, false)) << "a dead coroutine.wrap function changed";
 
     const auto start = std::chrono::steady_clock::now();
     const std::string viaWrap = WriteLua("close_wrap.lua",

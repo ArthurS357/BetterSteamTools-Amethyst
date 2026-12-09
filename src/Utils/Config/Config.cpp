@@ -176,16 +176,16 @@ namespace {
                 if (auto val = (*manifest)["failover"].value<bool>()) {
                     snapshot.manifestFailover = *val;
                 }
-                if (auto val = (*manifest)["timeout_resolve_ms"].value<int64_t>())
-                    snapshot.manifestTimeouts.resolve = static_cast<uint32_t>(*val);
-                if (auto val = (*manifest)["timeout_connect_ms"].value<int64_t>())
-                    snapshot.manifestTimeouts.connect = static_cast<uint32_t>(*val);
-                if (auto val = (*manifest)["timeout_send_ms"].value<int64_t>())
-                    snapshot.manifestTimeouts.send = static_cast<uint32_t>(*val);
-                // v1.8.3: clamped, so a negative value cannot wrap to ~49 days. 0 keeps its
-                // meaning (no per-read limit; ManifestFailoverLogic::CapTimeouts bounds it).
-                if (auto val = (*manifest)["timeout_recv_ms"].value<int64_t>())
-                    snapshot.manifestTimeouts.recv = static_cast<uint32_t>(std::clamp<int64_t>(*val, 0, 600000));
+                // v1.8.3: clamped to 0-600000, so a negative value cannot wrap to ~49 days.
+                // 0 keeps its meaning (no limit; ManifestFailoverLogic::CapTimeouts bounds it).
+                const auto readTimeout = [&](const char* key, uint32_t& out) {
+                    if (auto val = (*manifest)[key].value<int64_t>())
+                        out = static_cast<uint32_t>(std::clamp<int64_t>(*val, 0, 600000));
+                };
+                readTimeout("timeout_resolve_ms", snapshot.manifestTimeouts.resolve);
+                readTimeout("timeout_connect_ms", snapshot.manifestTimeouts.connect);
+                readTimeout("timeout_send_ms", snapshot.manifestTimeouts.send);
+                readTimeout("timeout_recv_ms", snapshot.manifestTimeouts.recv);
             }
 
             // [log]

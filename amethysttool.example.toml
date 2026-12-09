@@ -105,6 +105,7 @@ failover = true
 # timeout_connect_ms  — TCP handshake          (default: 5000)
 # timeout_send_ms     — request transmission   (default: 10000)
 # timeout_recv_ms     — response body download (default: 10000)
+# Each is clamped to 0-600000 (v1.8.3).
 timeout_resolve_ms = 5000
 timeout_connect_ms = 5000
 timeout_send_ms    = 10000
