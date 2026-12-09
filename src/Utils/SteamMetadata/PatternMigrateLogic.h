@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <optional>
@@ -414,8 +415,19 @@ namespace PatternMigrateLogic {
         while (f0 < n && mask[f0] == 0) ++f0;
         if (f0 == n) return r;
         const std::size_t last = img.text.size() - n;
+        // v1.8.2: when the first fixed byte is exact (mask 0xFF, the usual case), memchr
+        // jumps from one occurrence of it to the next instead of testing every offset. The
+        // count stays exact: no match is skipped, only offsets whose first fixed byte
+        // cannot match.
+        const bool exactFirst = mask[f0] == 0xFF;
         for (std::size_t i = 0; i <= last; ++i) {
-            if ((img.text[i + f0] & mask[f0]) != (bytes[f0] & mask[f0])) continue;
+            if (exactFirst) {
+                const void* hit = std::memchr(img.text.data() + i + f0, bytes[f0], last - i + 1);
+                if (!hit) break;
+                i = static_cast<std::size_t>(static_cast<const std::uint8_t*>(hit) - img.text.data()) - f0;
+            } else if ((img.text[i + f0] & mask[f0]) != (bytes[f0] & mask[f0])) {
+                continue;
+            }
             bool ok = true;
             for (std::size_t k = 0; k < n && ok; ++k)
                 ok = (img.text[i + k] & mask[k]) == (bytes[k] & mask[k]);
@@ -561,6 +573,37 @@ namespace PatternMigrateLogic {
         return ManualReason::None;
     }
 
+    // How far the candidate's code reaches for the anchor check: a leaf has no size, so the
+    // plain prefix plus one instruction; a .pdata function, its primary entry and chain.
+    // 0 when `rva` is not a .pdata begin although `fp` says it should be.
+    [[nodiscard]] inline std::size_t CandidateLimit(const ImageView& img, const FunctionFingerprint& fp,
+                                                    std::uint32_t rva)
+    {
+        if (!fp.hasPdata || fp.funcSize == 0) return kPrefixLen + 15;
+        const std::optional<RuntimeFunction> fn = FunctionBeginningAt(img.pdata, rva);
+        return fn ? static_cast<std::size_t>(fn->ExtentEnd() - fn->begin) : 0;
+    }
+
+    // Anchors, the last check of a migration: the functions already migrated that the
+    // recorded one called must be exactly the ones the candidate (at r.rva) calls. Callees
+    // not migrated yet cannot be checked; they are counted, not trusted. Sets r.verdict.
+    inline void CheckAnchors(const ImageView& img, const FunctionFingerprint& fp, std::size_t candLimit,
+                             const std::vector<NamedRva>& knownNew, MigrationResult& r)
+    {
+        const MaskedPrefix cand = MaskPrefix(CodeAt(img, r.rva, candLimit), r.rva, fp.bytes.size());
+        const std::vector<std::string> observed = NamesOfTargets(cand.callTargets, knownNew, fp.name);
+        std::vector<std::string> expected;
+        for (const std::string& callee : fp.calls) {
+            const bool isKnown = std::any_of(knownNew.begin(), knownNew.end(), [&](const NamedRva& k) {
+                return k.name == callee && k.name != fp.name;
+            });
+            if (isKnown) expected.push_back(callee);
+            else ++r.anchorsUnverified;
+        }
+        std::sort(expected.begin(), expected.end());
+        r.verdict = expected == observed ? Verdict::Migrated : Verdict::CallsMismatch;
+    }
+
     // One function against one image. `knownNew` is what has already been migrated in
     // `img` (name, new rva); it decides the anchor check.
     [[nodiscard]] inline MigrationResult MigrateOne(const ImageView& img, const FunctionFingerprint& fp,
@@ -641,26 +684,7 @@ namespace PatternMigrateLogic {
             }
         }
 
-        // Anchors: the functions already migrated that the recorded one called must be
-        // exactly the ones the candidate calls. Callees not migrated yet cannot be
-        // checked; they are counted, not trusted.
-        const MaskedPrefix cand = MaskPrefix(CodeAt(img, r.rva, candLimit), r.rva, fp.bytes.size());
-        const std::vector<std::string> observed = NamesOfTargets(cand.callTargets, knownNew, fp.name);
-        std::vector<std::string> expected;
-        for (const std::string& callee : fp.calls) {
-            const bool isKnown = std::any_of(knownNew.begin(), knownNew.end(), [&](const NamedRva& k) {
-                return k.name == callee && k.name != fp.name;
-            });
-            if (isKnown) expected.push_back(callee);
-            else ++r.anchorsUnverified;
-        }
-        std::sort(expected.begin(), expected.end());
-        if (expected != observed) {
-            r.verdict = Verdict::CallsMismatch;
-            return r;
-        }
-
-        r.verdict = Verdict::Migrated;
+        CheckAnchors(img, fp, candLimit, knownNew, r);
         return r;
     }
 
@@ -674,7 +698,9 @@ namespace PatternMigrateLogic {
     // Phase 2 re-checks every migrated function against the full migrated set and demotes
     // the ones whose callees disagree. A function wrongly migrated in phase 1 can make a
     // correct neighbour look divergent in phase 2: that errs towards "not migrated",
-    // never towards accepting more.
+    // never towards accepting more. Phase 2 checks only the anchors, at the rva phase 1
+    // found (v1.8.2): the scan is a pure function of (image, fingerprint), so repeating it
+    // would find the same single match, and it is the costly part (a full pass over .text).
     [[nodiscard]] inline std::vector<NamedMigration> MigrateAll(const ImageView& img,
                                                                 const std::vector<FunctionFingerprint>& fps)
     {
@@ -688,7 +714,9 @@ namespace PatternMigrateLogic {
         }
         for (std::size_t i = 0; i < fps.size(); ++i) {
             if (out[i].result.verdict != Verdict::Migrated) continue;
-            MigrationResult again = MigrateOne(img, fps[i], known);
+            MigrationResult again = out[i].result;
+            again.anchorsUnverified = 0;
+            CheckAnchors(img, fps[i], CandidateLimit(img, fps[i], again.rva), known, again);
             if (again.verdict != Verdict::Migrated) out[i].result = std::move(again);
             else out[i].result.anchorsUnverified = again.anchorsUnverified;
         }

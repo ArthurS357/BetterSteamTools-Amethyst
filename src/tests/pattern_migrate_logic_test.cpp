@@ -903,4 +903,139 @@ namespace {
         SUCCEED();
     }
 
+    // ── v1.8.2 (P2): the faster scan and the single-scan second phase give the same answers ──
+
+    // The scan as it was before memchr: every offset, every byte.
+    ScanResult NaiveScan(const ImageView& img, const Bytes& bytes, const Bytes& mask) {
+        ScanResult r;
+        const std::size_t n = bytes.size();
+        if (n == 0 || n != mask.size() || img.text.size() < n) return r;
+        if (std::all_of(mask.begin(), mask.end(), [](std::uint8_t m) { return m == 0; })) return r;
+        for (std::size_t i = 0; i + n <= img.text.size(); ++i) {
+            bool ok = true;
+            for (std::size_t k = 0; k < n && ok; ++k)
+                ok = (img.text[i + k] & mask[k]) == (bytes[k] & mask[k]);
+            if (!ok) continue;
+            ++r.count;
+            if (r.rvas.size() < kMaxCandidates) r.rvas.push_back(img.textRva + static_cast<std::uint32_t>(i));
+        }
+        return r;
+    }
+
+    TEST(PatternMigrateScan, MemchrScanFindsEveryMatchTheNaiveScanFinds) {
+        // A text full of near-misses: the first fixed byte (0x48) is everywhere.
+        Bytes text;
+        for (std::size_t i = 0; i < 4000; ++i)
+            text.push_back(static_cast<std::uint8_t>(i % 7 == 0 ? 0x48 : (i * 31) & 0xFF));
+        ImageView img;
+        img.textRva = kTextRva;
+        img.text = std::span<const std::uint8_t>(text);
+
+        struct Pattern { Bytes bytes, mask; };
+        std::vector<Pattern> patterns;
+        // Exact first byte, wildcards in the middle, as the real fingerprints are.
+        for (std::size_t at : { std::size_t{0}, std::size_t{1500}, std::size_t{3990} }) {
+            Pattern p;
+            p.bytes.assign(text.begin() + at, text.begin() + at + 10);
+            p.mask.assign(10, 0xFF);
+            p.mask[4] = p.mask[5] = 0;
+            patterns.push_back(p);
+        }
+        // Wildcards first (the first fixed byte is not at offset 0) and a partial mask.
+        Pattern lead; lead.bytes.assign(text.begin() + 700, text.begin() + 712); lead.mask.assign(12, 0xFF);
+        lead.mask[0] = lead.mask[1] = 0;
+        patterns.push_back(lead);
+        Pattern partial; partial.bytes.assign(text.begin() + 700, text.begin() + 712); partial.mask.assign(12, 0xFF);
+        partial.mask[0] = 0xF0;
+        patterns.push_back(partial);
+        // A single byte that occurs often, and one that occurs nowhere.
+        patterns.push_back({ { 0x48 }, { 0xFF } });
+        patterns.push_back({ { 0x00, 0x00, 0x00 }, { 0xFF, 0xFF, 0xFF } });
+        // Occurrence at the very last offset, and a pattern as long as the text.
+        patterns.push_back({ Bytes(text.end() - 3, text.end()), Bytes(3, 0xFF) });
+        patterns.push_back({ text, Bytes(text.size(), 0xFF) });
+
+        for (const Pattern& p : patterns) {
+            const ScanResult fast = ScanText(img, p.bytes, p.mask);
+            const ScanResult slow = NaiveScan(img, p.bytes, p.mask);
+            EXPECT_EQ(fast.count, slow.count);
+            EXPECT_EQ(fast.rvas, slow.rvas);
+        }
+    }
+
+    // The second phase as it was: MigrateOne again, scan included.
+    std::vector<NamedMigration> MigrateAllRescanning(const ImageView& img, const std::vector<FunctionFingerprint>& fps) {
+        std::vector<NamedMigration> out(fps.size());
+        std::vector<NamedRva> known;
+        for (std::size_t i = 0; i < fps.size(); ++i) {
+            out[i].name = fps[i].name;
+            out[i].result = MigrateOne(img, fps[i], {});
+            if (out[i].result.verdict == Verdict::Migrated)
+                known.push_back({ fps[i].name, out[i].result.rva });
+        }
+        for (std::size_t i = 0; i < fps.size(); ++i) {
+            if (out[i].result.verdict != Verdict::Migrated) continue;
+            MigrationResult again = MigrateOne(img, fps[i], known);
+            if (again.verdict != Verdict::Migrated) out[i].result = std::move(again);
+            else out[i].result.anchorsUnverified = again.anchorsUnverified;
+        }
+        return out;
+    }
+
+    void ExpectSameMigration(const std::vector<NamedMigration>& a, const std::vector<NamedMigration>& b) {
+        ASSERT_EQ(a.size(), b.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            EXPECT_EQ(a[i].name, b[i].name);
+            EXPECT_EQ(a[i].result.verdict, b[i].result.verdict) << a[i].name;
+            EXPECT_EQ(a[i].result.reason, b[i].result.reason) << a[i].name;
+            EXPECT_EQ(a[i].result.rva, b[i].result.rva) << a[i].name;
+            EXPECT_EQ(a[i].result.newSize, b[i].result.newSize) << a[i].name;
+            EXPECT_EQ(a[i].result.matchCount, b[i].result.matchCount) << a[i].name;
+            EXPECT_EQ(a[i].result.candidates, b[i].result.candidates) << a[i].name;
+            EXPECT_EQ(a[i].result.anchorsUnverified, b[i].result.anchorsUnverified) << a[i].name;
+        }
+    }
+
+    TEST(PatternMigrateAll, SingleScanSecondPhaseMatchesTheRescanningOne) {
+        const OldWorld w = RecordWorld();                            // F called A
+
+        Img chain;                                                   // F calls A: all migrate
+        chain.Add(Func(0x01010101, 90));
+        const std::uint32_t b1 = chain.Add(Func(kSeedB, 100));
+        const std::uint32_t a1 = chain.Add(Func(kSeedA, 100));
+        const std::uint32_t f1 = chain.Add(Func(kSeedF, 100));
+        chain.PatchCall(f1, a1);
+        (void)b1;
+
+        Img wrong;                                                   // F calls B: F is demoted
+        wrong.Add(Func(kSeedA, 100));
+        const std::uint32_t b2 = wrong.Add(Func(kSeedB, 100));
+        const std::uint32_t f2 = wrong.Add(Func(kSeedF, 100));
+        wrong.PatchCall(f2, b2);
+
+        Img lost;                                                    // F is gone
+        lost.Add(Func(kSeedA, 100));
+        lost.Add(Func(kSeedB, 100));
+
+        Img twice;                                                   // F twice: ambiguous
+        twice.Add(Func(kSeedA, 100));
+        twice.Add(Func(kSeedF, 100));
+        twice.Add(Func(kSeedF, 100));
+
+        Img resized;                                                 // F 40% bigger: size mismatch
+        resized.Add(Func(kSeedA, 100));
+        resized.Add(Func(kSeedF, 140));
+
+        for (const Img* img : { &chain, &wrong, &lost, &twice, &resized })
+            ExpectSameMigration(MigrateAll(img->View(), w.fps), MigrateAllRescanning(img->View(), w.fps));
+
+        const OldWorld recursive = RecordWorld(/*recursiveF=*/true);
+        Img self;
+        self.Add(Func(kSeedA, 100));
+        self.Add(Func(kSeedB, 100));
+        const std::uint32_t fs = self.Add(Func(kSeedF, 100));
+        self.PatchCall(fs, fs);
+        ExpectSameMigration(MigrateAll(self.View(), recursive.fps), MigrateAllRescanning(self.View(), recursive.fps));
+    }
+
 } // namespace
