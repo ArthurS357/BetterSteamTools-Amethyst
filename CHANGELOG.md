@@ -1,5 +1,23 @@
 # Changelog
 
+## [v1.8.4] - 2026-12-16
+
+Fixes `Failed to load steamui.dll` on Steam 11.34.72.15. Only the `dwmapi.dll` proxy and the build script change; `AmethystTool.dll` is the same code as v1.8.3 (same exports, same engine behaviour, same config and Lua sandbox).
+
+### Fixed
+- **`dwmapi.dll` forwarded every export to itself, so any Steam module that imports `dwmapi.dll` failed to load.** The 103 forwarders were written as `DWMAPI.<name>`. `dwmapi` is not a KnownDLL, so Windows resolved that bare name through the normal search order, found the proxy in the Steam root (application directory first) and forwarded to the proxy again. No export ever resolved (`GetProcAddress` failed with error 193) and the loader aborted before any `DllMain` ran. Steam 11.34.72.15 made `steamui.dll` import `DwmSetWindowAttribute` (`bin\vgui2_s.dll` imports it too), so Steam stopped at startup with `Steam - Fatal error: Failed to load steamui.dll`. The forwarders now point at the real system library by absolute path (`C:\Windows\System32\dwmapi.<name>`), names and ordinals unchanged. The path is one macro (`DWMAPI_REAL`); it assumes Windows is installed in `C:\Windows`.
+- Checked on a copy of the 11.34.72.15 files: `steamui.dll` and `steamclient64.dll` load with all four files of the payload (`AmethystTool.dll`, `dwmapi.dll`, `xinput1_4.dll` and the LuaTools loader), and with the v1.8.3 `dwmapi.dll` the same copy fails with error 193. Confirmed on a live Steam 11.34.72.15 with the new `dwmapi.dll`.
+
+### Tools
+- `build.ps1` checks `dumpbin /exports` of `build\Release\dwmapi.dll` and fails the build if any forwarder is not an absolute path to the system `dwmapi.dll`. The old defect was invisible to the unit tests, the ABI check and the CRT check.
+
+### Not changed
+- No pattern files exist yet for `steamclient64.dll` `ab7eded1…` and `steamui.dll` `b14ff6e7…` (Steam 11.34.72.15). They are not needed for Steam to start; `pattern_migrate.exe` is the next step if a hook reports a missing pattern.
+
+### Tests
+- No test added (the defect is in the link-time export table, which a unit test cannot see; the new `build.ps1` check covers it).
+- Verified: 768/768 in Release and Debug, warnings 9/8 as before (all C4100), `TokeerUri` the only export of `AmethystTool.dll` at ordinal 1, static `/MT`.
+
 ## [v1.8.3] - 2026-12-09
 
 Limits for what a `.lua` file can consume, a clean slate for every `manifest.lua` reload, and the dead self-update code gone. Findings from the post-v1.8.1 audit and from the review of the unreleased v1.8.2, which this release replaces (v1.8.2 was never published); the findings that change the engine's contract (v1.9.0) are not in this release.

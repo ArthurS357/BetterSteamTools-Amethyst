@@ -307,6 +307,21 @@ if ($foundForbidden.Count -gt 0) {
 }
 Write-Ok 'No dynamic CRT dependency (vcruntime140/msvcp140/ucrtbase) - static /MT linkage confirmed.'
 
+# The dwmapi.dll proxy must forward to the REAL System32 dwmapi.dll by absolute path. A bare
+# "DWMAPI.Func" forwarder resolves to the proxy itself (dwmapi is not a KnownDLL) and breaks
+# every module of the Steam root that imports dwmapi (steamui.dll on Steam 11.34.72.15).
+Write-Step 'Verifying dwmapi.dll forwarders (Release/dwmapi.dll)'
+$dwmapiDll = Join-Path $BuildDir 'Release\dwmapi.dll'
+if (-not (Test-Path -LiteralPath $dwmapiDll)) {
+    Fail "Expected build output missing: $dwmapiDll"
+}
+$fwdLines = @(& $dumpbin /exports $dwmapiDll | Select-String -Pattern 'forwarded to')
+$goodFwd  = @($fwdLines | Where-Object { $_.Line -match 'forwarded to [A-Za-z]:\\[^\s)]*\\dwmapi\.' })
+if ($fwdLines.Count -eq 0 -or $goodFwd.Count -ne $fwdLines.Count) {
+    Fail "dwmapi.dll has $($fwdLines.Count - $goodFwd.Count) forwarder(s) that are not an absolute path to the system dwmapi.dll (self-forwarding loop)."
+}
+Write-Ok "All $($fwdLines.Count) dwmapi.dll exports forward to the system dwmapi.dll by absolute path."
+
 # ---------------------------------------------------------------------------
 # 9. Summary
 # ---------------------------------------------------------------------------
@@ -320,6 +335,7 @@ Write-Host ("Warnings       : Release={0}  Debug={1}" -f $warningCounts['release
 Write-Host ("Tests          : test-release=PASS  test-debug=PASS")
 Write-Host ("ABI check      : TokeerUri @ ordinal 1 -> PASS")
 Write-Host ("CRT check      : static /MT (no vcruntime/msvcp/ucrtbase) -> PASS")
+Write-Host ("Proxy check    : dwmapi.dll forwarders absolute -> PASS")
 Write-Host ("Release output : $releaseDll")
 Write-Host ("Debug output   : {0}" -f (Join-Path $BuildDir 'Debug\AmethystTool.dll'))
 Write-Host "=================================================" -ForegroundColor Cyan
