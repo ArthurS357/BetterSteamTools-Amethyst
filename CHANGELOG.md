@@ -1,5 +1,30 @@
 # Changelog
 
+## [v1.8.5] - 2026-12-22
+
+Hardening release (PR #16). Same config keys, same Lua sandbox limits; `dwmapi.dll` and `xinput1_4.dll` sources are unchanged since v1.8.4.
+
+### Security
+- **Debug logs no longer record secrets.** Depot keys, PICS and package tokens, tickets, CD keys, redemption links, manifest request codes, game command lines and HTTP bodies are logged as sizes, counts or status. URLs go through `Http::Logic::LogUrl`, which drops the query, the fragment and the userinfo. The published Release build still writes no logs.
+- **A config that exists but cannot be loaded at startup starts cautious.** `shadow.auto_migrate`, `manifest.failover` and `remote.revalidate` start off and `log.level` is `info`, because the user's opt-outs could not be read. A missing file keeps the normal defaults, and a reload that does not parse still keeps the previous values.
+
+### Fixed
+- **A fetched pattern TOML is written through a temp file and renamed** (`RemoteToml` uses `ReplaceCacheFile`). `enable-denuvo-compat.ps1` writes a uniquely named temp and swaps it in with `File.Replace`/`File.Move` instead of `Move-Item -Force`.
+- **The config watcher could miss a change.** A buffer overflow now reloads the config, and a watch that cannot be re-armed is reopened.
+- **A `.lua` file stayed open while its script ran**, so it could not be replaced or deleted while the script waited on HTTP. It is read into memory and closed first.
+- **No teardown on `DLL_PROCESS_DETACH`.** Joining threads and removing hooks under the loader lock could only deadlock. The active image is pinned (`GET_MODULE_HANDLE_EX_FLAG_PIN`), so it cannot be unloaded under its own hooks, and the two watcher threads are never destroyed. CloudRedirect's `CR_Shutdown` is no longer called when Steam exits.
+
+### CI
+- The build workflow no longer pushes to an `updates` branch, purges the upstream jsDelivr path or attaches a Debug zip to the release. The delete-version workflow only deletes the release and the tag, and validates its input.
+
+### Not changed
+- Low-risk log leftovers: SteamIDs, Lua error text, the redemption server's failure reason, CloudRedirect messages, short UGC/RemoteStorage hex at trace level, secrets embedded in a URL path.
+- A broken config still falls back to the built-in `manifest.url` and `url_template`.
+
+### Tests
+- +4: `config_load_test.cpp` (1, over the real `Config.cpp`), `http_logic_test.cpp` (+2, `LogUrl`), `luaconfig_concurrency_test.cpp` (+1, a `.lua` can be deleted while its script runs). The stale-temp sweep test also covers the script's temp-file name.
+- Verified: 772 tests in Release and Debug (1 skipped, `VersionPinDisk.ASymlinkAtTheTargetIsReplacedNotFollowed`), warnings 9/8 as before (all C4100), `TokeerUri` the only export of `AmethystTool.dll` at ordinal 1, static `/MT`.
+
 ## [v1.8.4] - 2026-12-16
 
 Fixes `Failed to load steamui.dll` on Steam 11.34.72.15. Only the `dwmapi.dll` proxy and the build script change; `AmethystTool.dll` is the same code as v1.8.3 (same exports, same engine behaviour, same config and Lua sandbox).
