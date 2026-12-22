@@ -1332,8 +1332,8 @@ namespace LuaConfig{
             const char* s = lua_tostring(L, -1);
             uint64_t parsed = 0;
             if (!ParseUInt64Decimal(s, &parsed)) {
-                LOG_MANIFEST_WARN("fetch_manifest_code({}) returned invalid numeric string '{}'",
-                                 gid, s);
+                LOG_MANIFEST_WARN("fetch_manifest_code({}) returned invalid numeric string ({} chars)",
+                                 gid, std::strlen(s));
                 lua_pop(L, 1);
                 return false;
             }
@@ -1345,7 +1345,7 @@ namespace LuaConfig{
             return false;
         }
 
-        LOG_MANIFEST_INFO("fetch_manifest_code({}) = {}", gid, *outCode);
+        LOG_MANIFEST_INFO("fetch_manifest_code({}) returned a code", gid);
         lua_pop(L, 1);
         return true;
     }
@@ -1385,8 +1385,8 @@ namespace LuaConfig{
             const char* s = lua_tostring(L, -1);
             uint64_t parsed = 0;
             if (!ParseUInt64Decimal(s, &parsed)) {
-                LOG_MANIFEST_WARN("fetch_manifest_code_ex({}, {}, {}) returned invalid numeric string '{}'",
-                                 app_id, depot_id, gid, s);
+                LOG_MANIFEST_WARN("fetch_manifest_code_ex({}, {}, {}) returned invalid numeric string ({} chars)",
+                                 app_id, depot_id, gid, std::strlen(s));
                 lua_pop(L, 1);
                 return false;
             }
@@ -1398,7 +1398,7 @@ namespace LuaConfig{
             return false;
         }
 
-        LOG_MANIFEST_INFO("fetch_manifest_code_ex({}, {}, {}) = {}", app_id, depot_id, gid, *outCode);
+        LOG_MANIFEST_INFO("fetch_manifest_code_ex({}, {}, {}) returned a code", app_id, depot_id, gid);
         lua_pop(L, 1);
         return true;
     }

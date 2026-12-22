@@ -246,7 +246,8 @@ namespace Hooks_NetPacket_AccessToken {
             LOG_PICS_WARN("Failed to ParseFromArray CMsgClientPICSProductInfoRequest");
             return false;
         }
-        LOG_PICS_DEBUG("CMsgClientPICSProductInfoRequest original body:\n{}", req.DebugString());
+        LOG_PICS_DEBUG("CMsgClientPICSProductInfoRequest original body: apps={} packages={} bytes={}",
+                       req.apps_size(), req.packages_size(), cbBody);
 
         bool needsPatch = false;
         for (const auto& app : req.apps()) {
@@ -269,9 +270,8 @@ namespace Hooks_NetPacket_AccessToken {
             if (LuaConfig::HasDepot(app.appid())) {
                 uint64_t token = LuaConfig::GetAccessToken(app.appid());
                 if (token) {
-                    LOG_PICS_DEBUG("CMsgClientPICSProductInfoRequest: inject appid={}: {} -> {}", app.appid(),
-                               app.has_access_token() ? std::to_string(app.access_token()) : "absent",
-                               token);
+                    LOG_PICS_DEBUG("CMsgClientPICSProductInfoRequest: inject appid={} (request {} a token)",
+                                   app.appid(), app.has_access_token() ? "had" : "lacked");
                     app.set_access_token(token);
                     ++injected;
                 } else {
@@ -295,7 +295,8 @@ namespace Hooks_NetPacket_AccessToken {
             return false;
         }
 
-        LOG_PICS_DEBUG("CMsgClientPICSProductInfoRequest: modified body: {}", req.DebugString());
+        LOG_PICS_DEBUG("CMsgClientPICSProductInfoRequest: modified body: apps={} bytes={}",
+                       req.apps_size(), g_cbSendNewBody);
 #ifdef OPENSTEAMTOOL_LOGGING_ENABLED
         RecordSent(req);
 #endif
@@ -386,7 +387,9 @@ namespace Hooks_NetPacket_UserStats {
             LOG_ACHIEVEMENT_WARN("Player::GetUserStats response: failed to ParseFromArray original header");
             return;
         }
-        LOG_ACHIEVEMENT_DEBUG("Player::GetUserStats response: original header:\n{}", hdrMsg.DebugString());
+        // Never DebugString() a CMsgProtoBufHeader: it carries wg_token / webui_auth_key.
+        LOG_ACHIEVEMENT_DEBUG("Player::GetUserStats response: original header: eresult={} jobid_target={}",
+                              hdrMsg.eresult(), hdrMsg.jobid_target());
 
         // Look up appid via jobid_target -> jobid_source match
         AppId_t appId = 0;
@@ -407,7 +410,8 @@ namespace Hooks_NetPacket_UserStats {
         g_cbNewHdr = static_cast<uint32>(hdrMsg.ByteSizeLong());
         if (g_cbNewHdr > kMaxHdrSize || !hdrMsg.SerializeToArray(g_NewHdr, kMaxHdrSize))
             return;
-        LOG_ACHIEVEMENT_DEBUG("Player::GetUserStats response: modified header:\n{}", hdrMsg.DebugString());
+        LOG_ACHIEVEMENT_DEBUG("Player::GetUserStats response: modified header: eresult={} jobid_target={}",
+                              hdrMsg.eresult(), hdrMsg.jobid_target());
         g_NeedReplaceHdr = true;
 
         // Body: strip stats (only if appid was matched and is in our config)
@@ -856,7 +860,8 @@ namespace Hooks_NetPacket_ETicket {
             LOG_NETPACKET_WARN("ClientRequestEncryptedAppTicketResponse: failed to ParseFromArray");
             return;
         }
-        LOG_NETPACKET_DEBUG("ClientRequestEncryptedAppTicketResponse: original body:\n{}", resp.DebugString());
+        LOG_NETPACKET_DEBUG("ClientRequestEncryptedAppTicketResponse: original: appid={} eresult={} bytes={}",
+                            resp.app_id(), resp.eresult(), cbBody);
 
         if (resp.eresult() == k_EResultOK) return;
         if (!LuaConfig::HasDepot(resp.app_id())) return;
@@ -882,7 +887,8 @@ namespace Hooks_NetPacket_ETicket {
             return;
         }
         
-        LOG_NETPACKET_DEBUG("ClientRequestEncryptedAppTicketResponse: modified body:\n{}", resp.DebugString());
+        LOG_NETPACKET_DEBUG("ClientRequestEncryptedAppTicketResponse: modified: appid={} eresult={} bytes={}",
+                            resp.app_id(), resp.eresult(), encSize);
 
         g_cbNewBody = static_cast<uint32>(encSize);
         g_NeedReplaceBody = true;
@@ -1222,8 +1228,8 @@ namespace Hooks_NetPacket_ManifestProbe {
         [[maybe_unused]] const int32 res = hdr.has_eresult() ? hdr.eresult() : 0;
 
         if (code) {
-            LOG_MANIFEST_INFO("ManifestProbe recv: app={} depot={} gid={} -> code={} (eresult={})",
-                              appId, depotId, gid, code, res);
+            LOG_MANIFEST_INFO("ManifestProbe recv: app={} depot={} gid={} -> code received (eresult={})",
+                              appId, depotId, gid, res);
         } else {
             // eresult 2 is generic failure, which normally means the depot is
             // not licensed to this account. eresult 8 (InvalidParam) has also
@@ -1403,8 +1409,7 @@ namespace Hooks_NetPacket_Manifest {
             return;
         }
 
-        LOG_MANIFEST_DEBUG("GetManifestRequestCode recv: injecting code={} for jobid={}",
-                            code, jobId);
+        LOG_MANIFEST_DEBUG("GetManifestRequestCode recv: injecting code for jobid={}", jobId);
 
         // Header: set eresult=OK
         hdr.set_eresult(static_cast<int32_t>(k_EResultOK));
@@ -1766,7 +1771,8 @@ namespace Hooks_NetPacket_OnlineFix {
             LOG_ONLINEFIX_WARN("OnlineFix: failed to parse CMsgClientGamesPlayed");
             return false;
         }
-        LOG_ONLINEFIX_DEBUG("OnlineFix: original body:\n{}", msg.DebugString());
+        LOG_ONLINEFIX_DEBUG("OnlineFix: original body: games_played={} bytes={}",
+                            msg.games_played_size(), cbBody);
 
         Hooks_NetPacket_RichPresence::TrackSend(msg, pHdr, cbHdr);
 
@@ -1803,7 +1809,8 @@ namespace Hooks_NetPacket_OnlineFix {
             return false;
         }
 
-        LOG_ONLINEFIX_DEBUG("OnlineFix: modified body:\n{}", msg.DebugString());
+        LOG_ONLINEFIX_DEBUG("OnlineFix: modified body: games_played={} bytes={}",
+                            msg.games_played_size(), g_cbSendNewBody);
         return true;
     }
 
@@ -2042,8 +2049,7 @@ namespace Hooks_NetPacket_LegacyKey {
             if (g_pending.size() < 64)
                 g_pending.push_back(std::move(pkt));
         }
-        LOG_NETPACKET_DEBUG("LegacyKey: app={} answered locally ({} bytes, key '{}')",
-                            appId, total, *key);
+        LOG_NETPACKET_DEBUG("LegacyKey: app={} answered locally ({} bytes)", appId, total);
         return true;
     }
 

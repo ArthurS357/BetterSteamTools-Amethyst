@@ -88,8 +88,8 @@ namespace {
         resp.set_piSignature(ticket.signatureOffset);
         resp.set_pcbSignature(ticket.signatureSize);
 
-        LOG_IPC_DEBUG("IClientUser::GetAppOwnershipTicketExtendedData: AppId={} {}", 
-                        appId,resp.DebugString());
+        LOG_IPC_DEBUG("IClientUser::GetAppOwnershipTicketExtendedData: AppId={} ticket_bytes={} total_size={}",
+                        appId, ticket.data.size(), ticket.totalSize);
     }
 
     // [Post-Handler]: IClientUser::RequestEncryptedAppTicket
@@ -185,7 +185,7 @@ namespace {
         resp.set_pcbTicket(ticketSize);
         if (!resp.set_pTicket(ticket)) return;
 
-        LOG_IPC_DEBUG("GetEncryptedAppTicket: AppId={} {}", appId, resp.DebugString());
+        LOG_IPC_DEBUG("GetEncryptedAppTicket: AppId={} ticket_bytes={}", appId, ticketSize);
     }
 
 } // namespace

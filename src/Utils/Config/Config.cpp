@@ -1,6 +1,7 @@
 #include "Config.h"
 #include "OSTPlatform/include/Encoding.h"
 #include "OSTPlatform/include/Http.h"
+#include "OSTPlatform/include/HttpLogic.h"
 #include "Utils/Config/DonateConfigLogic.h"
 #include "Utils/Logging/Log.h"
 #include "Utils/SteamMetadata/ManifestClient.h"
@@ -113,7 +114,7 @@ namespace {
 
     void ApplyManifestProvider(const std::string& provider) {
         if (!ManifestClient::SetProvider(provider)) {
-            LOG_WARN("Unknown manifest.url \"{}\", keeping default", provider);
+            LOG_WARN("Unknown manifest.url \"{}\", keeping default", OSTPlatform::Http::Logic::LogUrl(provider));
             ManifestClient::SetProvider(ManifestUrlLogic::kDefaultProviderName);
         }
     }

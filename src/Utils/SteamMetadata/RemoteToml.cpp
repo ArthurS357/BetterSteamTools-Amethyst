@@ -10,6 +10,7 @@
 #include "RemoteToml.h"
 #include "OSTPlatform/include/Encoding.h"
 #include "OSTPlatform/include/Http.h"
+#include "OSTPlatform/include/HttpLogic.h"
 #include "Utils/Config/Config.h"
 #include "Utils/Logging/Log.h"
 #include "Utils/SteamMetadata/RemoteTomlLogic.h"
@@ -42,7 +43,7 @@ namespace {
                 out.push_back(tmpl);
             else
                 LOG_WARN("RemoteToml: remote.url_template entry missing "
-                         "{{channel}}/{{component}}/{{sha256}}, skipping: {}", tmpl);
+                         "{{channel}}/{{component}}/{{sha256}}, skipping: {}", OSTPlatform::Http::Logic::LogUrl(tmpl));
         }
         if (out.empty())
             LOG_WARN("RemoteToml: no valid remote.url_template entries; remote fetch disabled");
@@ -137,26 +138,25 @@ Result FetchOnMiss(const Request& request, const std::string& sha256)
         [&](const std::string& url, uint32_t resolveMs, uint32_t connectMs,
             uint32_t sendMs, uint32_t recvMs) {
             LOG_INFO("RemoteToml({}/{}): downloading {}",
-                     request.channel, request.component, url);
+                     request.channel, request.component, OSTPlatform::Http::Logic::LogUrl(url));
             OSTPlatform::Http::Result r = OSTPlatform::Http::Execute(
                 L"GET", url.c_str(), nullptr, 0, nullptr, resolveMs, connectMs, sendMs, recvMs);
             if (!RemoteTomlLogic::IsMirrorHit(r.ok, r.status))
                 LOG_WARN("RemoteToml({}/{}): mirror failed ({} ok={} HTTP={})",
-                         request.channel, request.component, url, r.ok, r.status);
+                         request.channel, request.component, OSTPlatform::Http::Logic::LogUrl(url), r.ok, r.status);
             return r;
         },
         lastUrl);
 
     // 5. Remote OK → write cache, return body.
     if (RemoteTomlLogic::IsMirrorHit(http.ok, http.status) && !http.body.empty()) {
-        std::ofstream ofs(cachePath, std::ios::binary);
-        if (ofs) {
-            ofs.write(http.body.data(),
-                      static_cast<std::streamsize>(http.body.size()));
+        // Atomic: a crash or a full disk must not leave a truncated TOML under this DLL's
+        // hash, which the cache-first path would trust on every later start.
+        if (ReplaceCacheFile(cachePath, http.body)) {
             LOG_INFO("RemoteToml({}/{}): cached to {}",
                      request.channel, request.component, cachePathText);
         } else {
-            LOG_WARN("RemoteToml({}/{}): could not open {} for writing",
+            LOG_WARN("RemoteToml({}/{}): could not write {}",
                      request.channel, request.component, cachePathText);
         }
         out.body = std::move(http.body);
@@ -175,7 +175,7 @@ Result FetchOnMiss(const Request& request, const std::string& sha256)
         LOG_WARN("RemoteToml({}/{}): remote failed (last URL {} HTTP {}); "
                  "falling back to local cache {}",
                  request.channel, request.component,
-                 lastUrl.empty() ? "<none>" : lastUrl, http.status, cachePathText);
+                 lastUrl.empty() ? "<none>" : OSTPlatform::Http::Logic::LogUrl(lastUrl), http.status, cachePathText);
 
         std::ifstream ifs(cachePath, std::ios::binary);
         if (ifs) {
@@ -199,7 +199,7 @@ Result FetchOnMiss(const Request& request, const std::string& sha256)
     // 7. Total failure — caller handles popup / degraded mode.
     LOG_WARN("RemoteToml({}/{}): no source available (last URL: {} HTTP {})",
              request.channel, request.component,
-             lastUrl.empty() ? "<none>" : lastUrl, http.status);
+             lastUrl.empty() ? "<none>" : OSTPlatform::Http::Logic::LogUrl(lastUrl), http.status);
     return out;
 }
 
@@ -231,7 +231,7 @@ RemoteBody FetchRemoteOnly(const Request& request, const std::string& sha256,
     for (const std::string& url : urls) {
         if (requireHttps && !RemoteTomlLogic::IsHttpsUrl(url)) {
             LOG_WARN("RemoteToml({}/{}): revalidation skips non-https mirror {}",
-                     request.channel, request.component, url);
+                     request.channel, request.component, OSTPlatform::Http::Logic::LogUrl(url));
             continue;
         }
         out.url = url;
@@ -243,7 +243,7 @@ RemoteBody FetchRemoteOnly(const Request& request, const std::string& sha256,
             // a body identical to the caller's cache says nothing: try the next mirror.
             if (!skipBody.empty() && http.body == skipBody) {
                 LOG_DEBUG("RemoteToml({}/{}): {} serves the cached body, trying next mirror",
-                          request.channel, request.component, url);
+                          request.channel, request.component, OSTPlatform::Http::Logic::LogUrl(url));
                 continue;
             }
             out.ok = true;
@@ -251,7 +251,7 @@ RemoteBody FetchRemoteOnly(const Request& request, const std::string& sha256,
             return out;
         }
         LOG_DEBUG("RemoteToml({}/{}): revalidate mirror miss ({} ok={} HTTP={})",
-                  request.channel, request.component, url, http.ok, http.status);
+                  request.channel, request.component, OSTPlatform::Http::Logic::LogUrl(url), http.ok, http.status);
     }
     return out;
 }

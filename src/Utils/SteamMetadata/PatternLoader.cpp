@@ -1,6 +1,7 @@
 #include "PatternLoader.h"
 #include "OSTPlatform/include/Dialog.h"
 #include "OSTPlatform/include/Encoding.h"
+#include "OSTPlatform/include/HttpLogic.h"
 #include "OSTPlatform/include/Memory.h"
 #include "OSTPlatform/include/Numbers.h"
 #include "Utils/Config/Config.h"
@@ -428,7 +429,7 @@ void Revalidate(const RevalidationJob& job, bool enabled)
     // Hooks were already installed (or skipped) from the old file, so the new one
     // takes effect on the next Steam start -- swapping live hooks is not worth the risk.
     LOG_INFO("PatternLoader: {} cache updated from {} ({}/{} missing function(s) now resolve); "
-             "restart Steam to apply", job.info.component, remote.url, resolved, job.missing.size());
+             "restart Steam to apply", job.info.component, OSTPlatform::Http::Logic::LogUrl(remote.url), resolved, job.missing.size());
     OSTPlatform::Dialog::ShowInfo(
         "AmethystTool - Signatures Updated",
         "AmethystTool downloaded an updated signature file for " + job.info.component + ".\n\n" +
@@ -633,7 +634,7 @@ bool Load(OSTPlatform::DynamicLibrary::ModuleHandle module, const std::string& d
             r.fromCache = false;
             stopgap     = false;
             LOG_INFO("PatternLoader: published TOML for {} found at {}; it replaces the auto-migrated one",
-                     component, fresh.url);
+                     component, OSTPlatform::Http::Logic::LogUrl(fresh.url));
         } else {
             r.cacheFallback = true;   // the network was tried and gave nothing better
         }

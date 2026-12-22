@@ -7,8 +7,23 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 namespace OSTPlatform::Http::Logic {
+
+    // What a log may say about a URL: scheme, host and path. The query and fragment carry
+    // keys, tickets and codes, and userinfo carries a password. Text that is not a URL (a
+    // provider name) only loses what follows '?' or '#'.
+    [[nodiscard]] inline std::string LogUrl(std::string_view url) {
+        url = url.substr(0, url.find_first_of("?#"));
+        const std::size_t scheme = url.find("://");
+        if (scheme == std::string_view::npos) return std::string(url);
+        const std::size_t host = scheme + 3;
+        const std::size_t at = url.substr(0, url.find('/', host)).rfind('@');
+        if (at == std::string_view::npos || at < host) return std::string(url);
+        return std::string(url.substr(0, host)).append(url.substr(at + 1));
+    }
 
     // Wall-clock budget for reading one response body. The per-call WinHTTP timeouts only
     // bound a single stalled read: a server dripping a byte every few seconds never trips

@@ -66,3 +66,21 @@ TEST(HttpLogic, TotalReadBudgetIsCapped) {
     EXPECT_EQ(TotalReadBudget(0xFFFFFFFFu, 256 * 1024), kMaxTotalReadBudget);
     EXPECT_EQ(TotalReadBudget(0, 0xFFFFFFFFu), kMaxTotalReadBudget);
 }
+
+// Every URL a log prints goes through LogUrl: nothing after '?' or '#', no userinfo.
+// The values below are made up.
+TEST(HttpLogicLogUrl, DropsQueryFragmentAndUserinfo) {
+    EXPECT_EQ(LogUrl("https://host.example/a/b?key=FAKEKEY&ticket=FAKETICKET"), "https://host.example/a/b");
+    EXPECT_EQ(LogUrl("https://host.example/a#code=FAKECODE"), "https://host.example/a");
+    EXPECT_EQ(LogUrl("http://user:FAKEPASS@host.example:8080/p"), "http://host.example:8080/p");
+    EXPECT_EQ(LogUrl("https://user:p@FAKEPASS@host.example"), "https://host.example");
+    EXPECT_EQ(LogUrl("https://host.example?token=FAKETOKEN"), "https://host.example");
+}
+
+TEST(HttpLogicLogUrl, KeepsWhatCarriesNoSecret) {
+    EXPECT_EQ(LogUrl("https://host.example/pattern/steamui/abc.toml"),
+              "https://host.example/pattern/steamui/abc.toml");
+    EXPECT_EQ(LogUrl("https://host.example/users/a@b"), "https://host.example/users/a@b");
+    EXPECT_EQ(LogUrl("opensteamtool"), "opensteamtool") << "a manifest.url provider name";
+    EXPECT_EQ(LogUrl(""), "");
+}

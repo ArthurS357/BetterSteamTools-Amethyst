@@ -4,6 +4,7 @@
 #include "Utils/HookSupport/VehCommon.h"
 #include "dllmain.h"
 
+#include <cstring>
 #include <mutex>
 #include <optional>
 
@@ -47,8 +48,9 @@ namespace {
             g_NetworkingSocketsActive = false;
             g_SuppressAppIdFlip = OnlineFixLogic::ShouldSuppressAppIdFlip(cmdLine);
             pGameID->SetAppID(kOnlineFixAppId);
-            LOG_MISC_INFO("SpawnProcess: appid {} -> {}, realappid={}, cmd=\"{}\"",
-                          appId, kOnlineFixAppId, g_SuppressAppIdFlip, cmdLine);
+            // Length only: a game command line can carry launcher session tokens.
+            LOG_MISC_INFO("SpawnProcess: appid {} -> {}, realappid={}, cmd_len={}",
+                          appId, kOnlineFixAppId, g_SuppressAppIdFlip, std::strlen(cmdLine));
         } else {
             g_OnlineFixRealAppId = 0;
             g_SuppressAppIdFlip = false;
