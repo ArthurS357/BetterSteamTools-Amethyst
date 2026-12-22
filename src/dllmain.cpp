@@ -253,13 +253,19 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReason, PVOID pvReserved)
             return TRUE;   // e.g. rundll32 amethysttool:// handler — no injection here
         if (!ClaimProcessForThisImage())
             return TRUE;   // another AmethystTool image (e.g. the OpenSteamTool.dll alias) is already active
+        // Pin this image: the hooks and threads started below run its code until Steam
+        // exits and nothing tears them down, so a FreeLibrary must not unmap it. No
+        // module is loaded here, so it is safe under the loader lock.
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&DllMain), &pinned);
         // Hand off all real work to a worker thread to avoid running file I/O,
         // module loading and detour transactions under the loader lock.
         OSTPlatform::Thread::StartDetached([module = reinterpret_cast<OSTPlatform::DynamicLibrary::ModuleHandle>(hModule)] {
             return InitThread(module);
         });
     }
-    // No DLL_PROCESS_DETACH work: the DLL is never unloaded on its own, so detach means
+    // No DLL_PROCESS_DETACH work: the active image is pinned above, so its detach means
     // Steam is exiting. Joining threads or removing hooks under the loader lock can only
     // deadlock, and the OS reclaims everything.
 
