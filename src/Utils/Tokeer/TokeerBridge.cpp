@@ -177,7 +177,9 @@ void Redeem(const std::string& code) {
 }
 
 void HandleUri(const std::string& rawUrl) {
-    LOG_INFO("TokeerBridge: HandleUri raw='{}'", rawUrl);
+    // Lengths only below: a link carries the redemption code, and a malformed one can
+    // put it anywhere, including where the action is expected.
+    LOG_INFO("TokeerBridge: HandleUri ({} chars)", rawUrl.size());
 
     // rundll32 does its own lightweight command-line parsing and does NOT strip quotes
     // from the trailing argument the way a normal EXE's argv would — since the registry
@@ -186,7 +188,7 @@ void HandleUri(const std::string& rawUrl) {
     // quote style) plus incidental whitespace before checking the scheme.
     const Parsing::ParsedUri parsed = Parsing::ParseUri(rawUrl);
     if (!parsed.matchedScheme) {
-        LOG_WARN("TokeerBridge: ignoring non-{} URL (cleaned='{}')", Parsing::kUriScheme, parsed.cleaned);
+        LOG_WARN("TokeerBridge: ignoring non-{} URL ({} chars)", Parsing::kUriScheme, parsed.cleaned.size());
         return;
     }
 
@@ -202,7 +204,7 @@ void HandleUri(const std::string& rawUrl) {
         }
         RefreshAchievements(*target);
     } else {
-        LOG_WARN("TokeerBridge: unknown action '{}'", parsed.action);
+        LOG_WARN("TokeerBridge: unknown action ({} chars)", parsed.action.size());
     }
 }
 

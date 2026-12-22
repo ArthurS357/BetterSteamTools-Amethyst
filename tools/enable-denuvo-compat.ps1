@@ -92,13 +92,20 @@ function Test-SameBytes([byte[]]$a, [byte[]]$b) {
     return $true
 }
 
-# Write to a temp file next to the alias, then move it into place, so a failure
-# never leaves a truncated alias behind.
+# Write to a uniquely named temp file next to the alias, then swap it in, so neither a
+# failure nor a second run leaves a truncated or missing alias. The ".amethyst-tmp"
+# suffix keeps a leftover within reach of the DLL's stale-temp sweep.
 function Set-AliasBytes([string]$aliasPath, [byte[]]$bytes) {
-    $tmp = "$aliasPath.amethyst-tmp"
+    $tmp = "$aliasPath.ps1-$PID-$([guid]::NewGuid().ToString('N')).amethyst-tmp"
     try {
         [System.IO.File]::WriteAllBytes($tmp, $bytes)
-        Move-Item -LiteralPath $tmp -Destination $aliasPath -Force
+        if (Test-Path -LiteralPath $aliasPath -PathType Leaf) {
+            # [NullString]::Value, not $null: PowerShell passes $null to a string
+            # parameter as "", which Replace rejects.
+            [System.IO.File]::Replace($tmp, $aliasPath, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tmp, $aliasPath)
+        }
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }

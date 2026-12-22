@@ -1,6 +1,7 @@
 #include "Config.h"
 #include "OSTPlatform/include/Encoding.h"
 #include "OSTPlatform/include/Http.h"
+#include "OSTPlatform/include/HttpLogic.h"
 #include "Utils/Config/DonateConfigLogic.h"
 #include "Utils/Logging/Log.h"
 #include "Utils/SteamMetadata/ManifestClient.h"
@@ -113,7 +114,7 @@ namespace {
 
     void ApplyManifestProvider(const std::string& provider) {
         if (!ManifestClient::SetProvider(provider)) {
-            LOG_WARN("Unknown manifest.url \"{}\", keeping default", provider);
+            LOG_WARN("Unknown manifest.url \"{}\", keeping default", OSTPlatform::Http::Logic::LogUrl(provider));
             ManifestClient::SetProvider(ManifestUrlLogic::kDefaultProviderName);
         }
     }
@@ -345,6 +346,13 @@ namespace {
             shouldApplyDefault = !g_loadedOnce;
         }
         if (shouldApplyDefault) {
+            // The file exists (a missing one returned above) but could not be loaded, so
+            // the user's opt-outs are unknown: start with the cautious value of each.
+            snapshot.shadowAutoMigrate = false;
+            snapshot.manifestFailover  = false;
+            snapshot.remoteRevalidate  = false;
+            snapshot.logLevel          = LogLevel::Info;
+            LOG_WARN("Config unreadable at startup: auto_migrate, failover and revalidate off, log.level=info");
             ApplyManifestProvider(snapshot.manifestProvider);
             ManifestClient::SetUrlTemplateOverride(snapshot.manifestUrlTemplate);
             ManifestClient::SetFailoverEnabled(snapshot.manifestFailover);

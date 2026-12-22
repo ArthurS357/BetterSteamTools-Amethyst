@@ -188,6 +188,20 @@ TEST_F(LuaConfigConcurrency, ReloadSwapsAtomicallyWithNoGapWhileScriptIsBlocked)
     EXPECT_FALSE(LuaConfig::HasDepot(1003, false));
 }
 
+// The file is read and closed before the script runs. Only Windows can fail this: it
+// refuses to delete a file that std::ifstream still holds open.
+TEST_F(LuaConfigConcurrency, FileCanBeDeletedWhileItsScriptIsRunning) {
+    const std::string file = WriteLua("manifest.lua", "http_get('test://block')\naddappid(1004)\n");
+    ParseParkedInHttp parse(file);
+    ASSERT_TRUE(parse.Parked());
+
+    std::error_code ec;
+    EXPECT_TRUE(fs::remove(OSTPlatform::Encoding::Utf8ToPath(file), ec)) << ec.message();
+
+    parse.Finish();
+    EXPECT_TRUE(LuaConfig::HasDepot(1004, false)) << "the lines already read must still run";
+}
+
 TEST_F(LuaConfigConcurrency, TruncatedReloadKeepsThePreviousVersion) {
     const std::string file = WriteLua("truncated.lua", "addappid(2001)\n");
     LuaConfig::ParseFile(file);

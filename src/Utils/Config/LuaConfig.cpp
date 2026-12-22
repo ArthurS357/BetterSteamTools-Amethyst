@@ -1332,8 +1332,8 @@ namespace LuaConfig{
             const char* s = lua_tostring(L, -1);
             uint64_t parsed = 0;
             if (!ParseUInt64Decimal(s, &parsed)) {
-                LOG_MANIFEST_WARN("fetch_manifest_code({}) returned invalid numeric string '{}'",
-                                 gid, s);
+                LOG_MANIFEST_WARN("fetch_manifest_code({}) returned invalid numeric string ({} chars)",
+                                 gid, std::strlen(s));
                 lua_pop(L, 1);
                 return false;
             }
@@ -1345,7 +1345,7 @@ namespace LuaConfig{
             return false;
         }
 
-        LOG_MANIFEST_INFO("fetch_manifest_code({}) = {}", gid, *outCode);
+        LOG_MANIFEST_INFO("fetch_manifest_code({}) returned a code", gid);
         lua_pop(L, 1);
         return true;
     }
@@ -1385,8 +1385,8 @@ namespace LuaConfig{
             const char* s = lua_tostring(L, -1);
             uint64_t parsed = 0;
             if (!ParseUInt64Decimal(s, &parsed)) {
-                LOG_MANIFEST_WARN("fetch_manifest_code_ex({}, {}, {}) returned invalid numeric string '{}'",
-                                 app_id, depot_id, gid, s);
+                LOG_MANIFEST_WARN("fetch_manifest_code_ex({}, {}, {}) returned invalid numeric string ({} chars)",
+                                 app_id, depot_id, gid, std::strlen(s));
                 lua_pop(L, 1);
                 return false;
             }
@@ -1398,7 +1398,7 @@ namespace LuaConfig{
             return false;
         }
 
-        LOG_MANIFEST_INFO("fetch_manifest_code_ex({}, {}, {}) = {}", app_id, depot_id, gid, *outCode);
+        LOG_MANIFEST_INFO("fetch_manifest_code_ex({}, {}, {}) returned a code", app_id, depot_id, gid);
         lua_pop(L, 1);
         return true;
     }
@@ -1573,6 +1573,14 @@ namespace LuaConfig{
             }
         }
 
+        // Read it all and close before running anything: a script can block in HTTP for
+        // seconds, and an open handle would stop the file being replaced meanwhile.
+        std::vector<std::string> lines;
+        for (std::string text; std::getline(file, text);)
+            lines.push_back(std::move(text));
+        const bool readFailed = file.bad();
+        file.close();
+
         // Neither lock is held across HTTP: lua_pcall may block in http_get/http_post
         // (which release g_luaMutex), and g_stateMutex is not taken until the commit.
         // Staging lasts to the end of ParseFile; the commit's ops never stage anything.
@@ -1583,7 +1591,7 @@ namespace LuaConfig{
             LuaCall call;
             lua_State* L = call.get();
 
-            std::string chunk, line;
+            std::string chunk;
             // Only manifest.lua runs with the _ENV that holds http_get/http_post (v1.8.1). Each
             // parse gets a fresh one, kept alive by a registry ref until AdoptManifestEnv.
             const bool isManifest = IsManifestLua(filePath);
@@ -1637,7 +1645,7 @@ namespace LuaConfig{
                     chunkFailed = true;
                 }
             };
-            while (std::getline(file, line)) {
+            for (const std::string& line : lines) {
                 ++lineNo;
                 if (!chunk.empty()) chunk += '\n';
                 chunk += line;
@@ -1669,7 +1677,7 @@ namespace LuaConfig{
 
             // Zero lines counts: truncating is the first step of a non-atomic save.
             overBudget = t_overBudget;
-            incomplete = lineNo == 0 || !chunk.empty() || heldFailed || file.bad() || overBudget;
+            incomplete = lineNo == 0 || !chunk.empty() || heldFailed || readFailed || overBudget;
             if (incomplete) {
                 LOG_WARN("{}: empty, ends mid-statement, failed after a top-level local, or over its budget", OSTPlatform::Encoding::PathToUtf8(path.filename()));
             }

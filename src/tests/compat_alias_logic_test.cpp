@@ -415,18 +415,23 @@ namespace {
         const fs::path staleToml = dir_ / "opensteamtool.toml.1234-1-99.amethyst-tmp";
         const fs::path legacy    = dir_ / "OpenSteamTool.dll.amethyst-tmp";   // fixed name (script / early builds)
         const fs::path fresh     = dir_ / "OpenSteamTool.dll.5678-0-99.amethyst-tmp";  // a live writer's
+        // tools/enable-denuvo-compat.ps1's shape: ps1-<pid>-<guid>.
+        const fs::path script    = dir_ / "opensteamtool.toml.ps1-4321-0123456789abcdef0123456789abcdef.amethyst-tmp";
         Write(staleDll, "partial");  Write(staleToml, "partial");  Write(legacy, "partial");
+        Write(script, "partial");
         Write(fresh, "in progress");
         Age(staleDll, std::chrono::hours(2));
         Age(staleToml, std::chrono::hours(2));
         Age(legacy, std::chrono::hours(2));
+        Age(script, std::chrono::hours(2));
 
         const auto r = CompatAliasLogic::Apply(true, dir_, "1");
 
-        EXPECT_EQ(r.staleTempsRemoved, 3u);
+        EXPECT_EQ(r.staleTempsRemoved, 4u);
         EXPECT_FALSE(fs::exists(staleDll));
         EXPECT_FALSE(fs::exists(staleToml));
         EXPECT_FALSE(fs::exists(legacy));
+        EXPECT_FALSE(fs::exists(script));
         EXPECT_TRUE(fs::exists(fresh));                       // might be another process's live temp
         EXPECT_EQ(Read(fresh), "in progress");
         // And the aliases themselves came out right regardless.

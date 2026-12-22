@@ -152,6 +152,7 @@ add_executable(AmethystToolTests
     license_list_logic_test.cpp
     manifest_cache_logic_test.cpp
     donate_config_logic_test.cpp
+    config_load_test.cpp
     manifest_url_logic_test.cpp
     manifest_probe_logic_test.cpp
     manifest_donor_logic_test.cpp
@@ -218,6 +219,9 @@ add_executable(AmethystToolTests
     # [donate] TOML parsing/clamping, split out of Config.cpp so it compiles
     # here without Lua/LuaConfig, WinHTTP, or spdlog (see header comment above).
     "${CMAKE_CURRENT_SOURCE_DIR}/../Utils/Config/DonateConfigLogic.cpp"
+    # The real loader, for config_load_test.cpp (which fakes ManifestClient and the
+    # User-Agent setter it calls).
+    "${CMAKE_CURRENT_SOURCE_DIR}/../Utils/Config/Config.cpp"
     # ManifestClient's URL-selection/construction logic, split out so it
     # compiles here without WinHTTP, Config, or LuaConfig.
     "${CMAKE_CURRENT_SOURCE_DIR}/../Utils/SteamMetadata/ManifestUrlLogic.cpp"
@@ -246,9 +250,10 @@ add_executable(AmethystToolTests
     "${CMAKE_CURRENT_SOURCE_DIR}/../Utils/Config/LuaConfig.cpp"
 )
 
-# LuaConfig.cpp has non-ASCII comments, as AmethystTool compiles it with /utf-8.
+# LuaConfig.cpp and Config.cpp have non-ASCII comments, as AmethystTool compiles it with /utf-8.
 if(MSVC)
     set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/../Utils/Config/LuaConfig.cpp"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/../Utils/Config/Config.cpp"
         PROPERTIES COMPILE_OPTIONS "/utf-8")
 endif()
 

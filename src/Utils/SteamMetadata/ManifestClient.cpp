@@ -1,5 +1,6 @@
 #include "ManifestClient.h"
 #include "OSTPlatform/include/Http.h"
+#include "OSTPlatform/include/HttpLogic.h"
 #include "Utils/Config/Config.h"
 #include "Utils/Config/LuaConfig.h"
 #include "Utils/Logging/Log.h"
@@ -143,7 +144,7 @@ namespace ManifestClient {
             return true;
         }
         if (!HasGidPlaceholder(urlTemplate)) {
-            LOG_MANIFEST_WARN("manifest.url_template missing {{gid}}, ignoring: {}", urlTemplate);
+            LOG_MANIFEST_WARN("manifest.url_template missing {{gid}}, ignoring: {}", OSTPlatform::Http::Logic::LogUrl(urlTemplate));
             return false;
         }
         g_urlTemplateOverride = std::string(urlTemplate);

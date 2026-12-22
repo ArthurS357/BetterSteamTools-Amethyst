@@ -100,7 +100,7 @@ Result Execute(const wchar_t* method,
 
     ParsedUrl pu = ParseUrl(url);
     if (!pu.valid) {
-        OSTP_LOG_WARN("Invalid URL: {}", url ? url : "");
+        OSTP_LOG_WARN("Invalid URL: {}", Logic::LogUrl(url ? url : ""));
         return r;
     }
 
@@ -113,7 +113,7 @@ Result Execute(const wchar_t* method,
         WINHTTP_NO_PROXY_BYPASS,
         0);
     if (!hSession) {
-        OSTP_LOG_WARN("{} - WinHttpOpen failed (error={})", url ? url : "", GetLastError());
+        OSTP_LOG_WARN("{} - WinHttpOpen failed (error={})", Logic::LogUrl(url), GetLastError());
         return r;
     }
 
@@ -130,7 +130,7 @@ Result Execute(const wchar_t* method,
     HINTERNET hConnect = WinHttpConnect(hSession, pu.host.c_str(), pu.port, 0);
     if (!hConnect) {
         OSTP_LOG_WARN("{} - WinHttpConnect(host='{}', port={}) failed (error={})",
-                      url ? url : "",
+                      Logic::LogUrl(url),
                       Encoding::WideToUtf8(pu.host),
                       pu.port,
                       GetLastError());
@@ -148,7 +148,7 @@ Result Execute(const wchar_t* method,
         WINHTTP_DEFAULT_ACCEPT_TYPES,
         flags);
     if (!hRequest) {
-        OSTP_LOG_WARN("{} - WinHttpOpenRequest failed (error={})", url ? url : "", GetLastError());
+        OSTP_LOG_WARN("{} - WinHttpOpenRequest failed (error={})", Logic::LogUrl(url), GetLastError());
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
         return r;
@@ -160,16 +160,16 @@ Result Execute(const wchar_t* method,
             headers,
             static_cast<DWORD>(wcslen(headers)),
             WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
-            OSTP_LOG_WARN("{} - WinHttpAddRequestHeaders failed (error={})", url ? url : "", GetLastError());
+            OSTP_LOG_WARN("{} - WinHttpAddRequestHeaders failed (error={})", Logic::LogUrl(url), GetLastError());
         }
     }
 
     const DWORD totalLen = reqBodyLen;
     if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
             const_cast<void*>(reqBody), reqBodyLen, totalLen, 0)) {
-        OSTP_LOG_WARN("{} - WinHttpSendRequest failed (error={})", url, GetLastError());
+        OSTP_LOG_WARN("{} - WinHttpSendRequest failed (error={})", Logic::LogUrl(url), GetLastError());
     } else if (!WinHttpReceiveResponse(hRequest, nullptr)) {
-        OSTP_LOG_WARN("{} - WinHttpReceiveResponse failed (error={})", url, GetLastError());
+        OSTP_LOG_WARN("{} - WinHttpReceiveResponse failed (error={})", Logic::LogUrl(url), GetLastError());
     } else {
         DWORD sz = sizeof(r.status);
         if (!WinHttpQueryHeaders(
@@ -179,7 +179,7 @@ Result Execute(const wchar_t* method,
             &r.status,
             &sz,
             WINHTTP_NO_HEADER_INDEX)) {
-            OSTP_LOG_WARN("{} - WinHttpQueryHeaders(status) failed (error={})", url ? url : "", GetLastError());
+            OSTP_LOG_WARN("{} - WinHttpQueryHeaders(status) failed (error={})", Logic::LogUrl(url), GetLastError());
         }
 
         // v1.8.3: one allocation up front when the server announces the size; never past the
@@ -202,12 +202,12 @@ Result Execute(const wchar_t* method,
         while (true) {
             if (Logic::DeadlinePassed(readStart, std::chrono::steady_clock::now(), readBudget)) {
                 OSTP_LOG_WARN("{} - reading the body took more than {}ms, giving up",
-                              url ? url : "", readBudget.count());
+                              Logic::LogUrl(url), readBudget.count());
                 truncated = true;
                 break;
             }
             if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
-                OSTP_LOG_WARN("{} - WinHttpQueryDataAvailable failed (error={})", url ? url : "", GetLastError());
+                OSTP_LOG_WARN("{} - WinHttpQueryDataAvailable failed (error={})", Logic::LogUrl(url), GetLastError());
                 truncated = true;
                 break;
             }
@@ -219,7 +219,7 @@ Result Execute(const wchar_t* method,
             DWORD read = 0;
             if (!WinHttpReadData(hRequest, r.body.data() + off, static_cast<DWORD>(want), &read)) {
                 OSTP_LOG_WARN("{} - WinHttpReadData(size={}) failed (error={})",
-                              url ? url : "", want, GetLastError());
+                              Logic::LogUrl(url), want, GetLastError());
                 r.body.resize(off);
                 truncated = true;
                 break;
@@ -227,7 +227,7 @@ Result Execute(const wchar_t* method,
             r.body.resize(off + read);
             if (Logic::ExceededCap(r.body.size(), maxBodyBytes)) {
                 OSTP_LOG_WARN("{} - body is larger than the {}-byte limit, discarding the rest",
-                              url ? url : "", maxBodyBytes);
+                              Logic::LogUrl(url), maxBodyBytes);
                 r.body.resize(maxBodyBytes);
                 truncated = true;
                 break;
@@ -235,13 +235,11 @@ Result Execute(const wchar_t* method,
         }
 
         if (r.status < 200 || r.status >= 300) {
-            OSTP_LOG_WARN("{} - unexpected HTTP {}  body={}",
-                             url,
+            // Never the body: it can hold tickets, manifest codes or an echoed secret.
+            OSTP_LOG_WARN("{} - unexpected HTTP {}  body_bytes={}",
+                             Logic::LogUrl(url),
                              r.status,
-                             r.body.size() > 512 ? r.body.substr(0, 512) + "..." : r.body);
-        } else {
-            OSTP_LOG_TRACE("{} - response body={} ({}bytes)",
-                           url ? url : "", r.body, r.body.size());
+                             r.body.size());
         }
         r.ok = !truncated;
     }
@@ -253,7 +251,7 @@ Result Execute(const wchar_t* method,
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
     OSTP_LOG_DEBUG("{} - elapsed: {}ms status={} body_bytes={}",
-                   url ? url : "", elapsed, r.status, r.body.size());
+                   Logic::LogUrl(url), elapsed, r.status, r.body.size());
 
     return r;
 }

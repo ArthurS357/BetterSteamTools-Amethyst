@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <string_view>
 #include <thread>
@@ -18,7 +19,9 @@ namespace ConfigFileWatcher {
 namespace {
 
 std::atomic<bool> g_running{false};
-std::thread g_watcherThread;
+// Never destroyed: nothing joins it when Steam exits (DllMain does no teardown), and
+// destroying a joinable std::thread calls std::terminate.
+std::thread& g_watcherThread = *new std::thread;
 std::string g_configPath;
 std::string g_defaultLuaDir;
 
@@ -106,18 +109,32 @@ void WatcherThread() {
     OSTPlatform::DirectoryWatch::Watch* watchPtr = &watch;
     std::vector<OSTPlatform::DirectoryWatch::Watch*> watches{watchPtr};
 
+    // Lost notifications (overflow, or a read that could not be re-armed) may have included
+    // the config, so both count as a change. Same recovery as LuaFileWatcher.
     auto drainEvent = [&]() {
         bool changed = ContainsConfigChange(watch.Drain(), targetFileName);
-        watch.IssueRead();
+        if (watch.TakeOverflow()) changed = true;
+        if (!watch.IssueRead()) {
+            LOG_WARN("Config watcher: IssueRead failed for '{}', reopening watch", dirPathUtf8);
+            changed = true;
+            if (!watch.Open(dirPathUtf8, 4096) || !watch.IssueRead()) {
+                LOG_WARN("Config watcher: failed to re-arm watch for '{}', disabling", dirPathUtf8);
+                watch.Cancel();
+            }
+        }
         return changed;
     };
 
-    while (g_running) {
+    while (g_running && watch.IsOpen()) {
         auto waitResult = OSTPlatform::DirectoryWatch::WaitAny(watches, 1000);
 
         if (!g_running) break;
         if (waitResult.status == OSTPlatform::DirectoryWatch::WaitStatus::Timeout) continue;
-        if (waitResult.status != OSTPlatform::DirectoryWatch::WaitStatus::Signaled) continue;
+        if (waitResult.status == OSTPlatform::DirectoryWatch::WaitStatus::Failed) {
+            // WaitAny fails at once, so retrying straight away would spin a core.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
+        }
 
         bool changed = drainEvent();
         while (g_running) {

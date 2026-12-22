@@ -295,8 +295,8 @@ namespace {
                 // than a real failure; logged at debug so it does not drown the
                 // useful lines.
                 ++unresolved;
-                LOG_PACKAGE_DEBUG("OwnedDepots: package {} did not resolve (token={})",
-                                  lic.packageId, lic.accessToken);
+                LOG_PACKAGE_DEBUG("OwnedDepots: package {} did not resolve (has_token={})",
+                                  lic.packageId, lic.accessToken != 0);
                 continue;
             }
 
