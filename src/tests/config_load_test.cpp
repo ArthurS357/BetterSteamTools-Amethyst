@@ -18,11 +18,15 @@
 #include <string>
 #include <string_view>
 
+namespace {
+    bool g_failover = true;
+}
+
 namespace ManifestClient {
     bool SetProvider(std::string_view) { return true; }
     const char* ActiveProviderName() { return "fake"; }
     bool SetUrlTemplateOverride(std::string_view) { return true; }
-    void SetFailoverEnabled(bool) {}
+    void SetFailoverEnabled(bool enabled) { g_failover = enabled; }
 }
 
 namespace OSTPlatform::Http {
@@ -41,12 +45,21 @@ TEST(ConfigLoad, FourKeysTomlShapesAndParseErrorFallback) {
         return Config::Load(OSTPlatform::Encoding::PathToUtf8(file));
     };
 
-    // First load of the process, broken file: every key is back at its default, so the
-    // opt-out and the quieter log level written above the error are lost.
-    EXPECT_TRUE(load("[shadow]\nauto_migrate = false\n[log]\nlevel = \"warn\"\n[lua]\npaths = [\"a\"\n").applied);
+    // First load of the process, broken file: the user's opt-outs cannot be read, so the
+    // permissive keys start off and the log stays quiet.
+    EXPECT_TRUE(load("[shadow]\nauto_migrate = true\n[log]\nlevel = \"trace\"\n[lua]\npaths = [\"a\"\n").applied);
     EXPECT_FALSE(Config::GetCompatDenuvoAliases());
     EXPECT_FALSE(Config::GetShadowRecord());
+    EXPECT_FALSE(Config::GetShadowAutoMigrate());
+    EXPECT_FALSE(Config::GetRemoteRevalidate());
+    EXPECT_FALSE(g_failover);
+    EXPECT_EQ(Config::GetLogLevel(), Config::LogLevel::Info);
+
+    // No file at all is not an error: the normal defaults.
+    EXPECT_TRUE(Config::Load(OSTPlatform::Encoding::PathToUtf8(dir / "absent.toml")).applied);
     EXPECT_TRUE(Config::GetShadowAutoMigrate());
+    EXPECT_TRUE(Config::GetRemoteRevalidate());
+    EXPECT_TRUE(g_failover);
     EXPECT_EQ(Config::GetLogLevel(), Config::LogLevel::Debug);
 
     const std::string_view edited =

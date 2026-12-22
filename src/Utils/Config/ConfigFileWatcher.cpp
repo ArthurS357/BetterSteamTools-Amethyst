@@ -19,7 +19,9 @@ namespace ConfigFileWatcher {
 namespace {
 
 std::atomic<bool> g_running{false};
-std::thread g_watcherThread;
+// Never destroyed: nothing joins it when Steam exits (DllMain does no teardown), and
+// destroying a joinable std::thread calls std::terminate.
+std::thread& g_watcherThread = *new std::thread;
 std::string g_configPath;
 std::string g_defaultLuaDir;
 

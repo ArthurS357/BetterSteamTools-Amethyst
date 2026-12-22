@@ -346,6 +346,13 @@ namespace {
             shouldApplyDefault = !g_loadedOnce;
         }
         if (shouldApplyDefault) {
+            // The file exists (a missing one returned above) but could not be loaded, so
+            // the user's opt-outs are unknown: start with the cautious value of each.
+            snapshot.shadowAutoMigrate = false;
+            snapshot.manifestFailover  = false;
+            snapshot.remoteRevalidate  = false;
+            snapshot.logLevel          = LogLevel::Info;
+            LOG_WARN("Config unreadable at startup: auto_migrate, failover and revalidate off, log.level=info");
             ApplyManifestProvider(snapshot.manifestProvider);
             ManifestClient::SetUrlTemplateOverride(snapshot.manifestUrlTemplate);
             ManifestClient::SetFailoverEnabled(snapshot.manifestFailover);

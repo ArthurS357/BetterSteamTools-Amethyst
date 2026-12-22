@@ -230,9 +230,6 @@ static bool IsSteamHost()
 // per-process name runs; any later image stays inert. Kernel32 object calls are
 // safe under the loader lock. Fail-open: if the mutex cannot be created at all
 // we behave exactly as before this guard existed.
-static HANDLE g_processClaim = nullptr;
-static bool   g_ownsProcess  = false;
-
 static bool ClaimProcessForThisImage()
 {
     wchar_t name[64];
@@ -244,8 +241,7 @@ static bool ClaimProcessForThisImage()
         CloseHandle(h);
         return false;
     }
-    g_processClaim = h;   // held until DLL_PROCESS_DETACH
-    return true;
+    return true;   // h stays open on purpose: the name must live as long as the process
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReason, PVOID pvReserved)
@@ -257,26 +253,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReason, PVOID pvReserved)
             return TRUE;   // e.g. rundll32 amethysttool:// handler — no injection here
         if (!ClaimProcessForThisImage())
             return TRUE;   // another AmethystTool image (e.g. the OpenSteamTool.dll alias) is already active
-        g_ownsProcess = true;
         // Hand off all real work to a worker thread to avoid running file I/O,
         // module loading and detour transactions under the loader lock.
         OSTPlatform::Thread::StartDetached([module = reinterpret_cast<OSTPlatform::DynamicLibrary::ModuleHandle>(hModule)] {
             return InitThread(module);
         });
     }
-    else if (dwReason == DLL_PROCESS_DETACH && IsSteamHost() && g_ownsProcess)
-    {
-        ConfigFileWatcher::Stop();
-        LuaFileWatcher::Stop();
-        ManifestDonor::Stop();
-        SteamUI::CoreUnhook();
-        SteamClient::CoreUnhook();
-        CloudRedirectHost::Shutdown();
-        if (g_processClaim) {
-            CloseHandle(g_processClaim);
-            g_processClaim = nullptr;
-        }
-    }
+    // No DLL_PROCESS_DETACH work: the DLL is never unloaded on its own, so detach means
+    // Steam is exiting. Joining threads or removing hooks under the loader lock can only
+    // deadlock, and the OS reclaims everything.
 
     return TRUE;
 }

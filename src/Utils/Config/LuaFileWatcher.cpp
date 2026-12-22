@@ -27,7 +27,9 @@ struct FileChange {
 };
 
 std::atomic<bool> g_running{false};
-std::thread g_watcherThread;
+// Never destroyed: nothing joins it when Steam exits (DllMain does no teardown), and
+// destroying a joinable std::thread calls std::terminate.
+std::thread& g_watcherThread = *new std::thread;
 std::vector<std::string> g_watchDirs;
 
 constexpr uint32_t kDebounceMs = 500;
