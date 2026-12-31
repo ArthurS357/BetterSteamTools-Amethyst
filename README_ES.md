@@ -316,18 +316,24 @@ Antes de cada instalación o actualización, Steam arma la lista de depots del j
 
 La lista vacía viene del estado local de Steam, no del `.lua`. En el caso investigado (Undertale, 391540, noviembre de 2026), la lista quedó vacía durante sesiones enteras de Steam. Steam informaba la misma propiedad para ese juego y sus depots que para los juegos que sí se instalaron. Borrar la caché de información de apps de Steam lo resolvió al primer intento.
 
+Dónde está esa caché depende de la versión de Steam:
+
+- Steam más reciente (visto en 11.36.18.21, diciembre de 2026): la carpeta `appcache\appinfo\`, dividida en 256 archivos `appinfo_00.vdf` … `appinfo_ff.vdf` (magic `0x0756442A`).
+- Steam anterior: el archivo único `appcache\appinfo.vdf`. El caso de arriba se investigó con esta disposición.
+
 1. Cierra Steam por completo (icono de la bandeja → Salir).
-2. Borra la caché de información de apps y el manifiesto del juego (aquí con copia de la caché):
+2. Aparta la caché de información de apps (esa es la copia de seguridad) y borra el manifiesto del juego:
    ```powershell
-   Copy-Item 'C:\Program Files (x86)\Steam\appcache\appinfo.vdf' 'C:\Program Files (x86)\Steam\appcache\appinfo.vdf.bak'
-   Remove-Item 'C:\Program Files (x86)\Steam\appcache\appinfo.vdf'
+   $cache = 'C:\Program Files (x86)\Steam\appcache'
+   if (Test-Path "$cache\appinfo") { Move-Item "$cache\appinfo" "$cache\appinfo.bak" }
+   if (Test-Path "$cache\appinfo.vdf") { Move-Item "$cache\appinfo.vdf" "$cache\appinfo.vdf.bak" -Force }
    Remove-Item 'C:\Program Files (x86)\Steam\steamapps\appmanifest_<appid>.acf' -ErrorAction SilentlyContinue
    ```
 3. Abre Steam. El primer inicio tarda más mientras Steam vuelve a descargar la información de las apps.
 4. Instala el juego.
 5. Si sigue fallando, cierra Steam, ábrelo de nuevo y reintenta. Solo reiniciar también funcionó, pero una vez en seis intentos.
 
-No vuelvas a poner el `appinfo.vdf` antiguo después: trae de vuelta el estado viejo. Steam reconstruye el archivo por sí mismo. En una compilación Debug, `manifest.log` muestra `BuildDepotDependency: app <appid> returned 0 depots` por cada llamada rechazada.
+No vuelvas a poner la caché antigua después: trae de vuelta el estado viejo. Steam la reconstruye por sí mismo. En una compilación Debug, `manifest.log` muestra `BuildDepotDependency: app <appid> returned 0 depots` por cada llamada rechazada.
 
 ## Antivirus y SmartScreen
 

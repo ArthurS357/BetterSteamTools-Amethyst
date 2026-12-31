@@ -322,18 +322,24 @@ url_template = "https://your.server/{channel}/{component}/{sha256}.toml"
 
 空列表来自 Steam 的本地状态，而不是 `.lua`。在已追踪的案例中（Undertale，391540，2026 年 11 月），列表在整个 Steam 会话期间一直为空；Steam 对该游戏及其 depot 报告的所有权与能正常安装的游戏相同。删除 Steam 的应用信息缓存后，第一次尝试就解决了
 
+这个缓存的位置取决于 Steam 版本：
+
+- 较新的 Steam（见于 11.36.18.21，2026 年 12 月）：文件夹 `appcache\appinfo\`，拆分为 256 个文件 `appinfo_00.vdf` … `appinfo_ff.vdf`（magic `0x0756442A`）
+- 较旧的 Steam：单个文件 `appcache\appinfo.vdf`。上述案例是在这种布局下追踪的
+
 1. 完全退出 Steam（托盘图标 → 退出）
-2. 删除应用信息缓存和该游戏的 app manifest（这里先备份缓存）：
+2. 把应用信息缓存移到一旁（即备份），并删除该游戏的 app manifest：
    ```powershell
-   Copy-Item 'C:\Program Files (x86)\Steam\appcache\appinfo.vdf' 'C:\Program Files (x86)\Steam\appcache\appinfo.vdf.bak'
-   Remove-Item 'C:\Program Files (x86)\Steam\appcache\appinfo.vdf'
+   $cache = 'C:\Program Files (x86)\Steam\appcache'
+   if (Test-Path "$cache\appinfo") { Move-Item "$cache\appinfo" "$cache\appinfo.bak" }
+   if (Test-Path "$cache\appinfo.vdf") { Move-Item "$cache\appinfo.vdf" "$cache\appinfo.vdf.bak" -Force }
    Remove-Item 'C:\Program Files (x86)\Steam\steamapps\appmanifest_<appid>.acf' -ErrorAction SilentlyContinue
    ```
 3. 启动 Steam。第一次启动会慢一些，因为 Steam 要重新下载应用信息
 4. 安装游戏
 5. 如果仍然失败，退出 Steam、重新启动后再试。单纯重启也成功过，但六次里只有一次
 
-之后不要把旧的 `appinfo.vdf` 放回去：那会把过期状态带回来。Steam 会自行重建该文件。在 Debug 版本中，每次被拒绝的调用都会在 `manifest.log` 中显示 `BuildDepotDependency: app <appid> returned 0 depots`
+之后不要把旧的缓存放回去：那会把过期状态带回来。Steam 会自行重建它。在 Debug 版本中，每次被拒绝的调用都会在 `manifest.log` 中显示 `BuildDepotDependency: app <appid> returned 0 depots`
 
 ## 杀毒软件与 SmartScreen
 

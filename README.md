@@ -452,18 +452,24 @@ Steam builds a list of the game's depots before every install or update. When th
 
 The empty list comes from Steam's local state, not from the `.lua`. In the case that was traced (Undertale, 391540, November 2026), the list stayed empty for whole Steam sessions. Steam reported the same ownership for that game and its depots as for games that installed. Deleting Steam's app info cache fixed it on the first try.
 
+Where that cache lives depends on the Steam version:
+
+- Newer Steam (seen on 11.36.18.21, December 2026): the folder `appcache\appinfo\`, split into 256 files `appinfo_00.vdf` … `appinfo_ff.vdf` (magic `0x0756442A`).
+- Older Steam: the single file `appcache\appinfo.vdf`. The trace above was made on this layout.
+
 1. Exit Steam completely (tray icon → Exit).
-2. Delete the app info cache and the game's app manifest (here with a backup of the cache):
+2. Move the app info cache aside (this is the backup) and delete the game's app manifest:
    ```powershell
-   Copy-Item 'C:\Program Files (x86)\Steam\appcache\appinfo.vdf' 'C:\Program Files (x86)\Steam\appcache\appinfo.vdf.bak'
-   Remove-Item 'C:\Program Files (x86)\Steam\appcache\appinfo.vdf'
+   $cache = 'C:\Program Files (x86)\Steam\appcache'
+   if (Test-Path "$cache\appinfo") { Move-Item "$cache\appinfo" "$cache\appinfo.bak" }
+   if (Test-Path "$cache\appinfo.vdf") { Move-Item "$cache\appinfo.vdf" "$cache\appinfo.vdf.bak" -Force }
    Remove-Item 'C:\Program Files (x86)\Steam\steamapps\appmanifest_<appid>.acf' -ErrorAction SilentlyContinue
    ```
 3. Start Steam. The first start takes longer while Steam downloads app info again.
 4. Install the game.
 5. If it still fails, exit Steam, start it again and retry. A plain restart has also worked, but only once in six attempts.
 
-Do not put the old `appinfo.vdf` back afterwards: it brings the stale state back. Steam rebuilds the file on its own. In a Debug build, `manifest.log` shows `BuildDepotDependency: app <appid> returned 0 depots` for each rejected call.
+Do not put the old cache back afterwards: it brings the stale state back. Steam rebuilds it on its own. In a Debug build, `manifest.log` shows `BuildDepotDependency: app <appid> returned 0 depots` for each rejected call.
 
 ## Antivirus and SmartScreen
 
