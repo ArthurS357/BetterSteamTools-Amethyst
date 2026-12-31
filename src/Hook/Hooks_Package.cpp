@@ -18,13 +18,9 @@
 namespace {
     RESOLVE_FUNC(CUtlMemoryGrow,               void*, CUtlVector<AppId_t>*, int);
     RESOLVE_FUNC(MarkLicenseAsChanged,         int64, void*, uint32, bool);
-    // Steam's CUser handler for "appinfo update finished" (see IndexRebuildLogic.h).
-    // The upstream pattern TOML does not list it, so its signature lives here. The
-    // CUser field offsets are wildcarded; the handler stays correct if they move.
+    // Steam's CUser handler for "appinfo update finished"; its signature and the CUser
+    // flags it stores are in IndexRebuildLogic.h.
     RESOLVE_FUNC(OnAppInfoUpdated, void, void*, IndexRebuildLogic::AppInfoUpdateMsg*);
-    constexpr const char* kOnAppInfoUpdatedSig =
-        "83 7A 04 00 77 29 83 7A 08 00 77 23 80 B9 ?? ?? ?? ?? 00 75 12 80 B9 ?? ?? ?? ?? 00 "
-        "75 09 83 B9 ?? ?? ?? ?? 00 74 11 C6 81 ?? ?? ?? ?? 01 C3 66 C7 81 ?? ?? ?? ?? 01 01 C3";
 
     CAPTURE_THIS_FUNC(GetPackageInfo, PackageInfo*,g_pCPackageInfo,void* pThis, uint32 packageId, uint64 accessToken);
     
@@ -68,10 +64,12 @@ namespace {
     // ProcessPendingLicenseUpdates and rebuilds the ownership index on its own thread.
     // Neither of those is ever called from here: the index has no lock. Both callers run
     // inside CheckAppOwnership on a Steam thread (since v1.6.0 also the .lua reload, M4).
-    // ponytail: the trigger is one unlocked aligned 16-bit store into CUser. A race with
-    // RunFrame clearing the run flag is harmless: PPLU clears the rebuild flag before it
-    // rebuilds (0x9FA7DC, then the call at 0x9FA7E4), so a flag raised meanwhile is never
-    // lost.
+    // ponytail: the trigger is two unlocked byte stores into CUser, rebuild then run
+    // (one 16-bit store before 11.36.18.21). A race with RunFrame is harmless: x86 keeps
+    // the store order, RunFrame clears the run flag before it calls PPLU, and PPLU clears
+    // the rebuild flag before it rebuilds (11.36.18.21: 0xADD61B, then 0xABF2BE and the
+    // call at 0xABF2C5). A pass landing between the two stores either sees the rebuild
+    // flag or leaves the run flag set for the next frame.
     bool MarkLicenseAsChangedAndRequestRebuild() {
         void* user = g_pCUser;
         if (!user || !oMarkLicenseAsChanged) {
@@ -526,7 +524,7 @@ namespace Hooks_Package {
         RESOLVE_C(CUtlMemoryGrow);
         RESOLVE_C(MarkLicenseAsChanged);
         oOnAppInfoUpdated = reinterpret_cast<OnAppInfoUpdated_t>(
-            PatternLoader::FindUniqueSignature(client_hModule, kOnAppInfoUpdatedSig));
+            PatternLoader::FindUniqueSignature(client_hModule, IndexRebuildLogic::kOnAppInfoUpdatedSig));
         if (!oOnAppInfoUpdated)
             LOG_PACKAGE_WARN("OnAppInfoUpdated signature not found (or not unique): "
                              "injected apps stay unowned until Steam's next appinfo update");
