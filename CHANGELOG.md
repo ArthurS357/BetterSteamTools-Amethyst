@@ -1,5 +1,20 @@
 # Changelog
 
+## [v1.8.6] - 2026-12-30
+
+Fixes lua games failing with "Invalid content configuration" on Steam 11.36.18.21. Same config keys, same Lua sandbox limits; `dwmapi.dll` and `xinput1_4.dll` sources are unchanged since v1.8.4.
+
+### Fixed
+- **The ownership index rebuild trigger was not found on steamclient64 11.36.18.21.** Its handler was recompiled (two byte stores, `CUser+0x2408` then `+0x23F8`, instead of one 16-bit store), so the embedded signature matched nothing and the trigger was skipped. On a start with `apps updated 0` the injected apps stayed unowned. The signature now matches both forms, must still match exactly once, and lives in `Hook/IndexRebuildLogic.h`. The two stores add no race: x86 keeps their order, `RunFrame` clears the run flag before the license pass, and the pass clears the rebuild flag before it rebuilds.
+
+### Documentation
+- "Invalid content configuration" steps in the three READMEs cover the sharded app info cache (`appcache\appinfo\`, 256 files) as well as the older `appcache\appinfo.vdf`, and move the cache aside instead of deleting it.
+
+### Tests
+- +4: `index_rebuild_logic_test.cpp` matches the signature against the old and the 11.36.18.21 handler bytes, and rejects a truncated handler and near variations.
+- Verified: 776 tests in Release and Debug (1 skipped, `VersionPinDisk.ASymlinkAtTheTargetIsReplacedNotFollowed`), warnings 9/8 as before (all C4100), `TokeerUri` the only export of `AmethystTool.dll` at ordinal 1, static `/MT`.
+- Live, Debug build on Steam 11.36.18.21: a partly downloaded lua game (Bodycam, 2406770) resumed by itself on a start with `apps updated 0`.
+
 ## [v1.8.5] - 2026-12-22
 
 Hardening release (PR #16). Same config keys, same Lua sandbox limits; `dwmapi.dll` and `xinput1_4.dll` sources are unchanged since v1.8.4.
