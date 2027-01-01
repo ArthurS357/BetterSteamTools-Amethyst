@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <random>
 #include <string>
 #include <string_view>
@@ -213,7 +214,12 @@ namespace {
 
             const auto mintedAt = std::chrono::steady_clock::now();
             auto fut = Hooks_NetPacket::RequestManifestCode(appId, w.depotId, w.gid);
-            const uint64_t code = fut.get();
+            // Never block on Steam's reply: one lost to a disconnect used to stall the worker
+            // until some other request swept it. Longer than the probe's own 30 s timeout.
+            if (fut.wait_for(std::chrono::seconds(35)) != std::future_status::ready)
+                Hooks_NetPacket::ExpireStaleManifestRequests();
+            const uint64_t code =
+                fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready ? fut.get() : 0;
             ++g_mintedThisSession;
 
             if (!code) { ++refused; }

@@ -15,8 +15,13 @@
     do {                                       \
         bool _ost_detour_transaction_ok_ = OSTPlatform::Detour::BeginTransaction()
 
+// A failed attach or commit aborts the whole Detours transaction, so none of its hooks is
+// installed: say so in the popup, naming the Install() it happened in.
 #define HOOK_END()                            \
         _ost_detour_transaction_ok_ = OSTPlatform::Detour::CommitTransaction() && _ost_detour_transaction_ok_; \
+        if (!_ost_detour_transaction_ok_) {   \
+            PatternLoader::NoteHookFailure(std::string(__FUNCTION__) + ": Detours transaction failed"); \
+        }                                     \
     } while (0)
 
 #define UNHOOK_BEGIN()                        \
@@ -51,6 +56,7 @@ do {                                                              \
         o##name = (name##_t)_p_;                                  \
         if (!OSTPlatform::Detour::Attach(reinterpret_cast<void**>(&o##name), reinterpret_cast<void*>(hk##name))) { \
             _ost_detour_transaction_ok_ = false;                  \
+            PatternLoader::NoteHookFailure(#name " (Detours attach failed)"); \
         }                                                         \
     }                                                             \
 } while (0)

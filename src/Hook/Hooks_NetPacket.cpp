@@ -2478,4 +2478,11 @@ namespace Hooks_NetPacket {
     std::future<uint64_t> RequestManifestCode(AppId_t appId, uint32_t depotId, uint64_t gid) {
         return Hooks_NetPacket_ManifestProbe::Request(appId, depotId, gid);
     }
+
+    // Resolves (with 0) the requests Steam never answered. Request() sweeps them too, but a
+    // caller blocked on one future never makes that next request.
+    void ExpireStaleManifestRequests() {
+        std::lock_guard<std::mutex> lock(Hooks_NetPacket_ManifestProbe::g_Mutex);
+        Hooks_NetPacket_ManifestProbe::ExpireStale();
+    }
 }

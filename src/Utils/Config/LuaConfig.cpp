@@ -100,8 +100,9 @@ namespace LuaConfig{
     //    any coroutine a script creates, has it. HTTP time does not count: LuaMutexRelease
     //    pushes the deadline out by the time spent there. Past the deadline the hook fires on
     //    every instruction, so a loop wrapped in pcall cannot swallow the error and go on.
-    //    Not interruptible: one long C function (a pathological pattern, table.insert on a
-    //    huge __len). string.rep and table.move are guarded (v1.8.7, GuardedStringRep).
+    //    Not interruptible: one long C function (a pathological pattern; table.concat or
+    //    table.sort over an __index that needs no Lua code). string.rep, table.move,
+    //    table.insert and table.remove are guarded (v1.8.7, GuardedStringRep and below).
     //    __gc is refused for the same reason: Lua runs finalizers with hooks off.
     //  * Memory: LimitedAlloc below; see LuaLimits::kMemoryCap / kHostHeadroom.
     using LuaClock = std::chrono::steady_clock;
@@ -1021,6 +1022,63 @@ namespace LuaConfig{
         return lua_tocfunction(L, lua_upvalueindex(1))(L);
     }
 
+    // table.insert and table.remove shift one element per iteration in C, and a scripted __len
+    // (or a sparse table's border) makes that loop as long as the script likes. The shift is done
+    // here, over a length read once: calling the stock function after checking it would let
+    // __len answer differently the second time. Same results and argument checks as ltablib.c.
+    static int GuardedTableInsert(lua_State* L) {
+        ScriptBudgetHook(L, nullptr);
+        luaL_checktype(L, 1, LUA_TTABLE);
+        // First empty slot. Unsigned add: __len may return math.maxinteger.
+        const lua_Integer end = static_cast<lua_Integer>(static_cast<lua_Unsigned>(luaL_len(L, 1)) + 1u);
+        lua_Integer pos = end;
+        switch (lua_gettop(L)) {
+        case 2:
+            break;
+        case 3:
+            pos = luaL_checkinteger(L, 2);
+            luaL_argcheck(L, static_cast<lua_Unsigned>(pos) - 1u < static_cast<lua_Unsigned>(end), 2,
+                          "position out of bounds");
+            if (end > pos && LuaLimits::TableMoveTooLong(pos, end - 1))
+                return luaL_error(L, "table.insert: more than %d elements to shift",
+                                  static_cast<int>(LuaLimits::kMaxTableMove));
+            for (lua_Integer i = end; i > pos; --i) {
+                // A long __index chain makes one element expensive: the count limit is not
+                // a time limit, so look at the deadline along the way too.
+                if ((i & 1023) == 0) ScriptBudgetHook(L, nullptr);
+                lua_geti(L, 1, i - 1);
+                lua_seti(L, 1, i);
+            }
+            break;
+        default:
+            return luaL_error(L, "wrong number of arguments to 'insert'");
+        }
+        lua_seti(L, 1, pos);
+        return 0;
+    }
+
+    static int GuardedTableRemove(lua_State* L) {
+        ScriptBudgetHook(L, nullptr);
+        luaL_checktype(L, 1, LUA_TTABLE);
+        const lua_Integer size = luaL_len(L, 1);
+        lua_Integer pos = luaL_optinteger(L, 2, size);
+        if (pos != size)
+            luaL_argcheck(L, static_cast<lua_Unsigned>(pos) - 1u <= static_cast<lua_Unsigned>(size), 2,
+                          "position out of bounds");
+        if (pos < size && LuaLimits::TableMoveTooLong(pos, size - 1))
+            return luaL_error(L, "table.remove: more than %d elements to shift",
+                              static_cast<int>(LuaLimits::kMaxTableMove));
+        lua_geti(L, 1, pos);
+        for (; pos < size; ++pos) {
+            if ((pos & 1023) == 0) ScriptBudgetHook(L, nullptr);
+            lua_geti(L, 1, pos + 1);
+            lua_seti(L, 1, pos);
+        }
+        lua_pushnil(L);
+        lua_seti(L, 1, pos);
+        return 1;
+    }
+
     // Replaces lib.name in place with guard, which gets the original as upvalue 1.
     static void WrapLibFunction(lua_State* L, const char* lib, const char* name, lua_CFunction guard) {
         lua_getglobal(L, lib);
@@ -1208,6 +1266,8 @@ namespace LuaConfig{
         // In place, so string methods (("x"):rep) and every later copy get the guard too.
         WrapLibFunction(g_lua_state, LUA_STRLIBNAME, "rep", GuardedStringRep);
         WrapLibFunction(g_lua_state, LUA_TABLIBNAME, "move", GuardedTableMove);
+        WrapLibFunction(g_lua_state, LUA_TABLIBNAME, "insert", GuardedTableInsert);
+        WrapLibFunction(g_lua_state, LUA_TABLIBNAME, "remove", GuardedTableRemove);
 
         // Set up case-insensitive global lookup via __index on _G's metatable.
         lua_getglobal(g_lua_state, "_G");

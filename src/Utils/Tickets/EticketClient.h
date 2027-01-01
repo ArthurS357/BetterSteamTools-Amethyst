@@ -44,7 +44,8 @@ namespace EticketClient {
     // ticket spoofed at the netpacket layer always match the same account —
     // required by Denuvo titles that verify ownership over the network
     // (k_EMsgClientGetAppOwnershipTicket, e.g. Suicide Squad: KTJL).
-    // nonce and existingSteamId are only used on the first fetch for an app.
+    // A cached mint is reused unless a non-empty nonce differs from the one it was
+    // minted with, or existingSteamId names another account.
     std::optional<std::vector<uint8_t>> FetchOwnershipTicket(AppId_t appId, std::span<const uint8_t> nonce, uint64_t existingSteamId = 0);
 
 } // namespace EticketClient

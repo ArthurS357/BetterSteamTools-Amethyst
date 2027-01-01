@@ -1117,3 +1117,38 @@ TEST_F(LuaConfigConcurrency, RepeatedLongStringRepStopsAtTheBudget) {
     LuaConfig::ParseFile(pack);
     EXPECT_LT(std::chrono::steady_clock::now() - start, 5s) << "string.rep outran the CPU budget";
 }
+
+// v1.8.7: insert/remove shift in C too. The length can come from __len or from a sparse border.
+TEST_F(LuaConfigConcurrency, TableInsertAndRemoveStayBounded) {
+    const std::string pack = WriteLua("clib_shift.lua",
+        "local huge = setmetatable({}, { __len = function() return math.maxinteger - 1 end })\n"
+        "ok, err = pcall(table.insert, huge, 1, 'x')\n"
+        "if not ok and tostring(err):find('more than') then addappid(9184) end\n"
+        "ok, err = pcall(table.remove, huge, 1)\n"
+        "if not ok and tostring(err):find('more than') then addappid(9185) end\n"
+        "local calls = 0\n"
+        "local shifty = setmetatable({}, { __len = function() calls = calls + 1 return 0 end })\n"
+        "table.insert(shifty, 1, 'x') table.remove(shifty, 1)\n"
+        "if calls == 2 then addappid(9186) end\n");
+    const auto start = std::chrono::steady_clock::now();
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+    EXPECT_TRUE(LuaConfig::HasDepot(9184, false)) << "table.insert accepted a huge __len";
+    EXPECT_TRUE(LuaConfig::HasDepot(9185, false)) << "table.remove accepted a huge __len";
+    EXPECT_TRUE(LuaConfig::HasDepot(9186, false)) << "__len was read more than once per call";
+}
+
+TEST_F(LuaConfigConcurrency, TableInsertAndRemoveKeepStockBehaviour) {
+    const std::string pack = WriteLua("clib_stock.lua",
+        "local t = {1, 2, 4}\n"
+        "table.insert(t, 3, 3) table.insert(t, 5) table.insert(t, 1, 0)\n"
+        "if table.concat(t, ',') == '0,1,2,3,4,5' then addappid(9187) end\n"
+        "if table.remove(t, 1) == 0 and table.remove(t) == 5 and table.concat(t, ',') == '1,2,3,4'\n"
+        "   and table.remove({}) == nil and table.remove(t, #t + 1) == nil then addappid(9188) end\n"
+        "if not pcall(table.insert, t, 99, 1) and not pcall(table.insert, t)\n"
+        "   and not pcall(table.remove, t, 99) and not pcall(table.insert, 'x', 1) then addappid(9189) end\n");
+    LuaConfig::ParseFile(pack);
+    EXPECT_TRUE(LuaConfig::HasDepot(9187, false)) << "insert changed";
+    EXPECT_TRUE(LuaConfig::HasDepot(9188, false)) << "remove changed";
+    EXPECT_TRUE(LuaConfig::HasDepot(9189, false)) << "argument checks changed";
+}

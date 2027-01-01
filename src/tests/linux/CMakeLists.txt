@@ -70,6 +70,7 @@ set(LOGIC_TESTS
     remote_toml_logic_test.cpp
     remote_toml_load_source_test.cpp
     forge_base_cache_test.cpp
+    eticket_cache_logic_test.cpp
     manifest_hook_logic_test.cpp
     manifest_probe_logic_test.cpp
     fnvhash_test.cpp
@@ -77,6 +78,12 @@ set(LOGIC_TESTS
     http_logic_test.cpp
     depot_key_path_logic_test.cpp
     lua_limits_logic_test.cpp
+    # v1.8.7: portable suites that were Windows-only by omission
+    reeval_logic_test.cpp
+    pics_diagnostics_logic_test.cpp
+    app_id_vec_order_logic_test.cpp
+    injected_app_id_logic_test.cpp
+    index_rebuild_logic_test.cpp
     # logic with a .cpp unit
     config_migration_test.cpp
     online_fix_logic_test.cpp

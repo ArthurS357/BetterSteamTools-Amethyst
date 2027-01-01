@@ -114,8 +114,8 @@ namespace Config {
     // the value manifest.opensteamtool.com's WAF allowlists).
     inline std::string httpUserAgent;
 
-    // [stats]
-    inline bool statsEnableApi = true;
+    // [stats] - OFF: the API reveals which apps are launched. Opt-in only.
+    inline bool statsEnableApi = false;
 
     // [[inject]] - optional DLL injection into matching game processes.
     inline std::vector<InjectDll> injectDlls;
