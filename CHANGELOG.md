@@ -1,5 +1,40 @@
 # Changelog
 
+## [v1.8.7] - 2027-01-01
+
+Security, Lua sandbox, diagnostics and release hardening (PR #17: `73afda9`, `677cdc9`, `ad9b6ef`). Same config keys; `dwmapi.dll` and `xinput1_4.dll` sources are unchanged since v1.8.4.
+
+### Breaking
+- **`seteticketurl` exists only in `manifest.lua`** (`73afda9`). A call to it from any other `.lua` file is now an error.
+- **`table.sort` refuses a table with a metatable** (`ad9b6ef`), and one with more than 2^20 elements. It also checks the Lua CPU budget before every comparison, so sorting long strings can no longer hold Steam.
+- **Depot key names are parsed strictly** (`73afda9`). `std::from_chars` replaces `std::stoul` inside the hook, and a depot id followed by other characters (`123abc`) is ignored.
+- **Table and string bounds.** `table.move` (`73afda9`), `table.insert`, `table.remove` (`677cdc9`) and `table.concat` (`ad9b6ef`) refuse ranges or shifts over 2^20 elements; `string.rep` returns at once when the result would be empty (`73afda9`). Of these, only `insert` and `remove` check the CPU budget again while looping.
+
+### Fixed
+- **Privacy default before the first config load** (`677cdc9`): `Config.h` declared `statsEnableApi = true`; it is now `false`, as `stats.enable_api`.
+- **Missing critical hooks are reported** (`677cdc9`). A failed Detours attach or transaction, an unresolved `OnAppInfoUpdated` and an IPC handler with no spec now appear in the `Missing Signatures` popup. Release builds write no log, so they were silent.
+- **SteamUI** (`73afda9`): `FillInAppOverview` is not hooked when it resolves to the same address as the snapshot builder.
+- **NetPacket** (`73afda9`): a manifest request that times out no longer blocks in the `std::future` destructor; `GetUserStats` is rewritten for managed apps only; stats SteamIDs are also rewritten when `sha_schema` is set; the CD key queue holds 2048 and lets the request through when full.
+- **Crashes** (`73afda9`): detached threads and the startup Lua parse are wrapped in `try/catch (...)`.
+- **Denuvo scan** (`73afda9`): the main `.exe` is scanned even below 80 MB; the floor applies to DLLs only.
+- **Encrypted app tickets** (`677cdc9`): the cache is tied to the request nonce, and each `RequestEncryptedAppTicket` drops the previous request's ticket.
+- **Manifest donor** (`677cdc9`): waits at most 35 s for a code and then expires the request (`[donate]` stays off by default).
+
+### Build, CI and release
+- **Detours is pinned** to `adb07604aa56508448b95bf037c2a6d0d3b6831a` (`73afda9`).
+- **Windows CI runs `ctest`** and Linux CI builds six more pure-logic suites (`677cdc9`).
+- **`release.ps1`** requires a clean tree, a `-Version` matching `src/CMakeLists.txt`, and `OST_ENABLE_INJECT` / `OST_ENABLE_CLOUD_REDIRECT` off in `CMakeCache.txt` (`677cdc9`); it also refuses a cached `OST_ETICKET_URL` or `OST_TOKEER_URL` (`ad9b6ef`).
+- **`build.ps1`** counts `LNK` and `D9025` warnings, fails when `ctest` finds no test and requires exactly one export (`677cdc9`).
+- **`.github/workflows/main.yml` is removed** (`677cdc9`); releases are made with `release.ps1`.
+
+### Not changed
+- A single long C call, such as a pathological `string.find` pattern, still runs past the Lua CPU budget. The same holds for `table.move` and `table.concat` over a slow `__index` chain.
+
+### Tests
+- +15 over v1.8.6, including the privacy defaults and the Lua bounds.
+- Verified: 791 tests in Release and Debug (1 skipped locally, `VersionPinDisk.ASymlinkAtTheTargetIsReplacedNotFollowed`), warnings 9/8 C4100 plus 1 `D9025` each, `TokeerUri` the only export of `AmethystTool.dll` at ordinal 1, static `/MT`.
+- Live, Debug build before the version bump: downloads and games ran as before, the `Missing Signatures` popup appeared with an incomplete IPC spec, and a `.lua` calling `seteticketurl` was refused. The eticket and donor paths were not exercised.
+
 ## [v1.8.6] - 2026-12-30
 
 Fixes lua games failing with "Invalid content configuration" on Steam 11.36.18.21. Same config keys, same Lua sandbox limits; `dwmapi.dll` and `xinput1_4.dll` sources are unchanged since v1.8.4.
