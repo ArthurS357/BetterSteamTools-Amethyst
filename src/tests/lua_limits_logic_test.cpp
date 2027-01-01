@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <climits>
 #include <cstddef>
 #include <string>
 
@@ -91,4 +92,13 @@ TEST(LuaLimitsLogic, StagedBudgetCountsAFixedCostPerOp) {
     std::size_t accepted = 0;
     while (defaults.TryAdd(0)) ++accepted;
     EXPECT_EQ(accepted, LuaLimits::kMaxStagedBytes / LuaLimits::kStagedOpOverheadBytes);
+}
+
+TEST(LuaLimitsLogic, TableMoveLengthIsBoundedWithoutOverflow) {
+    constexpr long long kMax = LuaLimits::kMaxTableMove;
+    EXPECT_FALSE(LuaLimits::TableMoveTooLong(1, 0));
+    EXPECT_FALSE(LuaLimits::TableMoveTooLong(1, kMax));
+    EXPECT_TRUE(LuaLimits::TableMoveTooLong(1, kMax + 1));
+    EXPECT_TRUE(LuaLimits::TableMoveTooLong(LLONG_MIN, LLONG_MAX));
+    EXPECT_FALSE(LuaLimits::TableMoveTooLong(LLONG_MAX, LLONG_MIN));
 }

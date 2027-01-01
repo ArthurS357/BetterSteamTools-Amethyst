@@ -75,6 +75,7 @@ set(LOGIC_TESTS
     fnvhash_test.cpp
     http_user_agent_test.cpp
     http_logic_test.cpp
+    depot_key_path_logic_test.cpp
     lua_limits_logic_test.cpp
     # logic with a .cpp unit
     config_migration_test.cpp

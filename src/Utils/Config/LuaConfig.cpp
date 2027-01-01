@@ -100,7 +100,8 @@ namespace LuaConfig{
     //    any coroutine a script creates, has it. HTTP time does not count: LuaMutexRelease
     //    pushes the deadline out by the time spent there. Past the deadline the hook fires on
     //    every instruction, so a loop wrapped in pcall cannot swallow the error and go on.
-    //    Not interruptible: one long C function (string.rep, a pathological pattern).
+    //    Not interruptible: one long C function (a pathological pattern, table.insert on a
+    //    huge __len). string.rep and table.move are guarded (v1.8.7, GuardedStringRep).
     //    __gc is refused for the same reason: Lua runs finalizers with hooks off.
     //  * Memory: LimitedAlloc below; see LuaLimits::kMemoryCap / kHostHeadroom.
     using LuaClock = std::chrono::steady_clock;
@@ -346,7 +347,7 @@ namespace LuaConfig{
     static std::unordered_map<std::string, AppId_t> ProcessNameAppIdMap{};
     // App IDs that should bypass ProtectionScan and be treated as Denuvo games.
     static std::unordered_set<AppId_t> ForcedDenuvoSet{};
-    // On-demand eticket mint endpoint, set via seteticketurl() in Lua config.
+    // On-demand eticket mint endpoint, set via seteticketurl() in manifest.lua.
     // Empty = disabled (EticketClient falls back to credential-store ticket).
     static std::string EticketUrl{};
 
@@ -543,6 +544,28 @@ namespace LuaConfig{
         return ReturnHttpReply(L, RunHttp(L"POST", url, body, bodyLen, hdrs));
     }
 
+    static int lua_seteticketurl(lua_State* L);
+
+    // No Lua API: safe in a lua_CFunction frame.
+    static bool EqualsLowercase(const char* name, const char* lowercase) {
+        for (; *name && *lowercase; ++name, ++lowercase)
+            if (std::tolower(static_cast<unsigned char>(*name)) != *lowercase) return false;
+        return *name == *lowercase;
+    }
+
+    // __index of manifest.lua's _ENV. seteticketurl (any case) resolves only here (v1.8.7):
+    // like http_get, it picks a server Steam talks to. Other names come from the base copy,
+    // upvalue 1.
+    static int ManifestEnvIndex(lua_State* L) {
+        if (lua_type(L, 2) == LUA_TSTRING && EqualsLowercase(lua_tostring(L, 2), "seteticketurl")) {
+            lua_pushcfunction(L, lua_seteticketurl);
+            return 1;
+        }
+        lua_settop(L, 2);
+        lua_gettable(L, lua_upvalueindex(1));
+        return 1;
+    }
+
     // Pushes a NEW _ENV for one parse of manifest.lua (v1.8.2: one per parse, not one for the
     // life of the process): a table holding http_get and http_post, falling back to the
     // Initialize-time copy of the libraries (not the live _G: audit M1). Other scripts'
@@ -559,6 +582,7 @@ namespace LuaConfig{
         lua_setfield(L, -2, "http_post");
         lua_newtable(L);
         lua_rawgeti(L, LUA_REGISTRYINDEX, g_manifestBaseRef);
+        lua_pushcclosure(L, ManifestEnvIndex, 1);
         lua_setfield(L, -2, "__index");
         lua_setmetatable(L, -2);
     }
@@ -812,6 +836,7 @@ namespace LuaConfig{
         // seteticketurl("http://your-backend/eticket")
         // Endpoint that mints fresh nonce-bound encrypted app tickets for
         // strict Denuvo titles. Set to "" (or omit the call) to disable.
+        // manifest.lua only (ManifestEnvIndex): not a global, so packs cannot set it.
         if (lua_gettop(L) < 1 || !lua_isstring(L, 1))
             return luaL_error(L, "seteticketurl requires (url: string)");
         size_t urlLen = 0;
@@ -967,6 +992,42 @@ namespace LuaConfig{
         lua_insert(L, 1);
         lua_call(L, nargs, LUA_MULTRET);
         return lua_gettop(L);
+    }
+
+    // v1.8.7: string.rep and table.move loop in C, where the count hook cannot stop them.
+    // Both also check the deadline on entry, so calling them over and over cannot outrun the
+    // hook's sampling. Upvalue 1 is the original, a plain C function, called in this frame so
+    // its error messages stay stock.
+    static int GuardedStringRep(lua_State* L) {
+        ScriptBudgetHook(L, nullptr);
+        size_t len = 0, sepLen = 0;
+        luaL_checklstring(L, 1, &len);
+        luaL_checkinteger(L, 2);
+        luaL_optlstring(L, 3, "", &sepLen);
+        // The only unbounded case: any other result is capped by the memory limit, but
+        // an empty one allocates nothing and still loops n times.
+        if (len == 0 && sepLen == 0) {
+            lua_pushliteral(L, "");
+            return 1;
+        }
+        return lua_tocfunction(L, lua_upvalueindex(1))(L);
+    }
+
+    static int GuardedTableMove(lua_State* L) {
+        ScriptBudgetHook(L, nullptr);
+        if (LuaLimits::TableMoveTooLong(luaL_checkinteger(L, 2), luaL_checkinteger(L, 3)))
+            return luaL_error(L, "table.move: more than %d elements",
+                              static_cast<int>(LuaLimits::kMaxTableMove));
+        return lua_tocfunction(L, lua_upvalueindex(1))(L);
+    }
+
+    // Replaces lib.name in place with guard, which gets the original as upvalue 1.
+    static void WrapLibFunction(lua_State* L, const char* lib, const char* name, lua_CFunction guard) {
+        lua_getglobal(L, lib);
+        lua_getfield(L, -1, name);
+        lua_pushcclosure(L, guard, 1);
+        lua_setfield(L, -2, name);
+        lua_pop(L, 1);
     }
 
     // v1.8.3: a coroutine that died of an error is never closed. ScriptBudgetHook raises from
@@ -1144,6 +1205,10 @@ namespace LuaConfig{
         lua_setfield(g_lua_state, -2, "wrap");
         lua_pop(g_lua_state, 1);
 
+        // In place, so string methods (("x"):rep) and every later copy get the guard too.
+        WrapLibFunction(g_lua_state, LUA_STRLIBNAME, "rep", GuardedStringRep);
+        WrapLibFunction(g_lua_state, LUA_TABLIBNAME, "move", GuardedTableMove);
+
         // Set up case-insensitive global lookup via __index on _G's metatable.
         lua_getglobal(g_lua_state, "_G");
         if (!lua_getmetatable(g_lua_state, -1)) {
@@ -1162,7 +1227,6 @@ namespace LuaConfig{
         register_func(g_lua_state, "setlegacycdkey", lua_setlegacycdkey);
         register_func(g_lua_state, "addprocess", lua_addprocess);
         register_func(g_lua_state, "forcedenuvo", lua_forcedenuvo);
-        register_func(g_lua_state, "seteticketurl", lua_seteticketurl);
         register_func(g_lua_state, "setmanifestid", lua_setManifestid);
         register_func(g_lua_state, "setappticket", lua_setAppticket);
         register_func(g_lua_state, "seteticket", lua_setEticket);

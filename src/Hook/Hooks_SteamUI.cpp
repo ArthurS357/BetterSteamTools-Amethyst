@@ -4,6 +4,7 @@
 #include "dllmain.h"
 #include "steam_messages.pb.h"
 #include "Utils/HookSupport/VehCommon.h"
+#include "Utils/SteamMetadata/SteamDiagnostics.h"
 #include "Hook/ReevalLogic.h"
 #include <mutex>
 #include <unordered_set>
@@ -115,8 +116,23 @@ namespace Hooks_SteamUI
 
         RESOLVE_U(RepeatedFieldUint32_Add);
 
+        // Some pattern files resolve both names to one address (steamui.dll 2dfb0a5d...).
+        // Two detours there would chain hooks of different signatures and crash Steam, so
+        // the cosmetic one (purchase time) is skipped.
+        const void* fill = PatternLoader::FindPatternOptional(ui_hModule, "FillInAppOverview");
+        const bool sharedTarget = fill && fill ==
+            PatternLoader::FindPatternOptional(ui_hModule, "BuildCompleteAppOverviewChange");
+        if (sharedTarget) {
+            LOG_WARN("SteamUI: FillInAppOverview and BuildCompleteAppOverviewChange share one address; "
+                     "FillInAppOverview not hooked");
+            SteamDiagnostics::ShowWarning(
+                "AmethystTool - SteamUI pattern mismatch",
+                "Two SteamUI functions resolved to the same address for this Steam build.\n"
+                "Purchase dates in the library are not adjusted until the pattern file is fixed.");
+        }
+
         HOOK_BEGIN();
-        INSTALL_HOOK_U(FillInAppOverview);
+        if (!sharedTarget) INSTALL_HOOK_U(FillInAppOverview);
         INSTALL_HOOK_U(BuildCompleteAppOverviewChange);
         INSTALL_HOOK_U(CSteamUIAppControllerRunFrame);
         HOOK_END();

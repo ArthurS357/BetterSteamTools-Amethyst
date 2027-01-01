@@ -30,6 +30,7 @@
 #include <deque>
 #include <string>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -341,16 +342,12 @@ namespace Hooks_NetPacket_UserStats {
         LOG_ACHIEVEMENT_DEBUG("Player::GetUserStats request: original body:\n{}", req.DebugString());
         
         AppId_t appId = req.appid();
-        bool hasShaSchema = req.has_sha_schema() && !req.sha_schema().empty();
 
-        if (hasShaSchema) {
-            LOG_ACHIEVEMENT_WARN("Player::GetUserStats request: sha_schema is present, do not spoof");
-            return false;
-        }
         if (!LuaConfig::HasDepot(appId)) {
             LOG_ACHIEVEMENT_WARN("Player::GetUserStats request: appid={} is not in addappid", appId);
             return false;
         }
+        // A request with a cached sha_schema is spoofed too; only the steamid changes.
 
         // Save jobid_source -> appid for the response handler
         CMsgProtoBufHeader hdr;
@@ -377,7 +374,7 @@ namespace Hooks_NetPacket_UserStats {
     }
 
     // ── Recv: CPlayer_GetUserStats_Response (eMsg 147) ─────────
-    //     Header: set eresult=OK.  Body: strip stats (field 4).
+    //     Managed apps only. Header: set eresult=OK.  Body: strip stats (field 4).
     void HandleRecv_GetUserStatsResponse(const uint8* pHdr, uint32 cbHdr,
                                     const uint8* pBody, uint32 cbBody)
     {
@@ -406,15 +403,7 @@ namespace Hooks_NetPacket_UserStats {
             }
         }
 
-        hdrMsg.set_eresult(static_cast<int32_t>(k_EResultOK));
-        g_cbNewHdr = static_cast<uint32>(hdrMsg.ByteSizeLong());
-        if (g_cbNewHdr > kMaxHdrSize || !hdrMsg.SerializeToArray(g_NewHdr, kMaxHdrSize))
-            return;
-        LOG_ACHIEVEMENT_DEBUG("Player::GetUserStats response: modified header: eresult={} jobid_target={}",
-                              hdrMsg.eresult(), hdrMsg.jobid_target());
-        g_NeedReplaceHdr = true;
-
-        // Body: strip stats (only if appid was matched and is in our config)
+        // Header and body change only for a matched appid that is in our config.
         CPlayer_GetUserStats_Response resp;
         if (!resp.ParseFromArray(pBody, cbBody)){
             LOG_ACHIEVEMENT_WARN("Player::GetUserStats response: failed to ParseFromArray original response");
@@ -422,12 +411,18 @@ namespace Hooks_NetPacket_UserStats {
         }
         LOG_ACHIEVEMENT_DEBUG("Player::GetUserStats response: original body:\n{}", resp.DebugString());
 
-        if (!hasAppId || !LuaConfig::HasDepot(appId)) {
-            LOG_ACHIEVEMENT_DEBUG("Player::GetUserStats response: no appid match, skip body strip");
+        if (!NetPacketLogic::RewriteUserStats(hasAppId && LuaConfig::HasDepot(appId), hdrMsg, resp)) {
+            LOG_ACHIEVEMENT_DEBUG("Player::GetUserStats response: no appid match, passing through");
             return;
         }
 
-        resp.clear_stats();
+        g_cbNewHdr = static_cast<uint32>(hdrMsg.ByteSizeLong());
+        if (g_cbNewHdr > kMaxHdrSize || !hdrMsg.SerializeToArray(g_NewHdr, kMaxHdrSize))
+            return;
+        LOG_ACHIEVEMENT_DEBUG("Player::GetUserStats response: modified header: eresult={} jobid_target={}",
+                              hdrMsg.eresult(), hdrMsg.jobid_target());
+        g_NeedReplaceHdr = true;
+
         g_NewBodySize = static_cast<uint32>(resp.ByteSizeLong());
         if (!resp.SerializeToArray(const_cast<uint8*>(pBody), cbBody)){
             LOG_ACHIEVEMENT_WARN("Player::GetUserStats response: failed to SerializeToArray modified response");
@@ -1333,16 +1328,27 @@ namespace Hooks_NetPacket_Manifest {
             });
         }
 
-        auto task = std::async(std::launch::async,
-            [manifestGid, depotId, appId]() -> uint64 {
+        // A promise, not std::async: the last future of an std::async task blocks in its
+        // destructor until the fetch ends, which would make the recv-side timeout useless.
+        auto promise = std::make_shared<std::promise<uint64>>();
+        std::shared_future<uint64> result = promise->get_future().share();
+        const bool started = OSTPlatform::Thread::StartDetached(
+            [promise, manifestGid, depotId, appId]() -> uint32_t {
                 uint64 code = 0;
-                ManifestClient::FetchManifestRequestCode(manifestGid, &code, appId, depotId);
-                return code;
+                try {
+                    ManifestClient::FetchManifestRequestCode(manifestGid, &code, appId, depotId);
+                } catch (...) {
+                    LOG_MANIFEST_WARN("GetManifestRequestCode: fetch threw, gid={}", manifestGid);
+                    code = 0;
+                }
+                promise->set_value(code);   // always: future.get() must not see a broken promise
+                return 0;
             });
+        if (!started) return false;
 
         {
             std::lock_guard<std::mutex> lock(g_CodeMutex);
-            g_CodeFutures[jobId] = task.share();
+            g_CodeFutures[jobId] = std::move(result);
         }
 
         return false; // Don't modify the outgoing request body
@@ -2044,10 +2050,15 @@ namespace Hooks_NetPacket_LegacyKey {
         memcpy(pkt.data() + sizeof(ExtendedMsgHdr) + sizeof(MsgClientGetLegacyGameKeyResponse),
                key->c_str(), cchKey);                             // includes the NUL
 
+        bool queued = false;
         {
             std::lock_guard lk(g_queueMutex);
-            if (g_pending.size() < 64)
-                g_pending.push_back(std::move(pkt));
+            queued = NetPacketLogic::TryQueueReply(g_pending, std::move(pkt),
+                                                   NetPacketLogic::kMaxPendingLegacyKeys);
+        }
+        if (!queued) {
+            LOG_NETPACKET_WARN("LegacyKey: app={} reply queue full, request goes to Steam", appId);
+            return false;
         }
         LOG_NETPACKET_DEBUG("LegacyKey: app={} answered locally ({} bytes)", appId, total);
         return true;

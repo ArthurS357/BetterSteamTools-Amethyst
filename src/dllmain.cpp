@@ -142,8 +142,14 @@ static uint32_t InitThread(OSTPlatform::DynamicLibrary::ModuleHandle selfModule)
 
     std::vector<std::string> watchDirs =
         LuaConfig::MergeWatchDirs(Config::GetLuaPaths(), std::string(LuaDir));
-    for (const auto& dir : watchDirs)
-        LuaConfig::ParseDirectory(dir);
+    // Per directory: one that cannot be read must not abort the init, hooks included.
+    for (const auto& dir : watchDirs) {
+        try {
+            LuaConfig::ParseDirectory(dir);
+        } catch (...) {
+            LOG_ERROR("Lua config: loading {} aborted by an exception", dir);
+        }
+    }
 
     LuaFileWatcher::Start(watchDirs);
     ConfigFileWatcher::Start(ConfigPath, LuaDir);

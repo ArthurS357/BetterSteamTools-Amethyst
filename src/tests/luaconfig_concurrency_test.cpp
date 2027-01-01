@@ -1050,7 +1050,7 @@ TEST_F(LuaConfigConcurrency, StagedBytesCapRejectsHostHeapAmplificationEvenOnFir
     const std::string freshBytes = WriteLua("staged_bytes.lua",
         "addappid(9650)\n"
         "s = string.rep('A', 1048576)\n"
-        "ok, staged_err = pcall(function() for i = 1, 20 do seteticketurl(s) end end) staged_err = tostring(staged_err)\n"
+        "ok, staged_err = pcall(function() for i = 1, 20 do setlegacycdkey(9650, s) end end) staged_err = tostring(staged_err)\n"
         "addappid(9651)\n");
     LuaConfig::ParseFile(freshBytes);
     EXPECT_FALSE(LuaConfig::HasDepot(9650, false)) << "over-budget first load committed staged ops";
@@ -1067,4 +1067,53 @@ TEST_F(LuaConfigConcurrency, StagedBytesCapRejectsHostHeapAmplificationEvenOnFir
     EXPECT_FALSE(LuaConfig::HasDepot(9652, false)) << "over-ops first load committed staged ops";
     EXPECT_FALSE(LuaConfig::HasDepot(9653, false));
     EXPECT_TRUE(stoppedByStagedCap("probe_ops.lua")) << "the op loop stopped on something else";
+}
+
+// v1.8.7: seteticketurl picks where eticket requests go, so like http_get only manifest.lua
+// has it, in any case spelling.
+TEST_F(LuaConfigConcurrency, SetEticketUrlExistsOnlyInManifestLua) {
+    const std::string pack = WriteLua("eticket_pack.lua",
+        "if seteticketurl == nil and _G.seteticketurl == nil and setEticketUrl == nil then addappid(9171) end\n"
+        "seteticketurl('test://from-a-pack')\n");
+    LuaConfig::ParseFile(pack);
+    EXPECT_TRUE(LuaConfig::HasDepot(9171, false)) << "a pack sees seteticketurl";
+    EXPECT_TRUE(LuaConfig::GetEticketUrl().empty()) << "a pack set the eticket URL";
+
+    const std::string manifest = WriteLua("manifest.lua",
+        "if _G.seteticketurl == nil then addAppId(9172) end\n"
+        "setEticketUrl('test://eticket')\n");
+    LuaConfig::ParseFile(manifest);
+    EXPECT_TRUE(LuaConfig::HasDepot(9172, false)) << "the other functions stopped resolving in any case";
+    EXPECT_EQ(LuaConfig::GetEticketUrl(), "test://eticket");
+
+    // The URL outlives the file: put it back for the tests that share this process.
+    WriteLua("manifest.lua", "seteticketurl('')\n");
+    LuaConfig::ParseFile(manifest);
+    EXPECT_TRUE(LuaConfig::GetEticketUrl().empty());
+}
+
+// v1.8.7: string.rep and table.move loop in C, out of the count hook's reach.
+TEST_F(LuaConfigConcurrency, StringRepAndTableMoveStayBounded) {
+    const std::string pack = WriteLua("clib.lua",
+        "if string.rep('', math.maxinteger) == '' and (''):rep(math.maxinteger, '') == '' then addappid(9181) end\n"
+        "ok, err = pcall(table.move, {}, 1, math.maxinteger - 1, 2)\n"
+        "if not ok and tostring(err):find('more than') then addappid(9182) end\n"
+        "if ('ab'):rep(3, ',') == 'ab,ab,ab' and table.move({1, 2, 3}, 1, 3, 2)[4] == 3 then addappid(9183) end\n");
+    const auto start = std::chrono::steady_clock::now();
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+    EXPECT_TRUE(LuaConfig::HasDepot(9181, false)) << "string.rep of two empty strings";
+    EXPECT_TRUE(LuaConfig::HasDepot(9182, false)) << "table.move accepted a huge range";
+    EXPECT_TRUE(LuaConfig::HasDepot(9183, false)) << "ordinary rep/move changed";
+}
+
+// v1.8.7: each call is one VM instruction, so the hook alone would sample far too late.
+TEST_F(LuaConfigConcurrency, RepeatedLongStringRepStopsAtTheBudget) {
+    LuaConfig::SetScriptBudgetMsForTesting(300);
+    const std::string pack = WriteLua("clib_loop.lua",
+        "s = string.rep('x', 1048576)\n"
+        "while true do string.rep(s, 16) end\n");
+    const auto start = std::chrono::steady_clock::now();
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s) << "string.rep outran the CPU budget";
 }

@@ -6,6 +6,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <utility>
+#include <vector>
+
+class CMsgProtoBufHeader;
+class CPlayer_GetUserStats_Response;
 
 // Pure wire-layout logic behind Hooks_NetPacket.cpp, split out so it compiles
 // in the unit-test binary without HookMacros/Detour/the hook engine -- same
@@ -98,6 +104,27 @@ namespace NetPacketLogic {
         pHdr   = data + sizeof(MsgHdr);
         pBody  = data + off;
         cbBody = size - off;
+        return true;
+    }
+
+    // ── Player.GetUserStats reply ───────────────────────────────────────
+    // A managed app's reply gets eresult=OK and loses its stats. Any other reply
+    // must reach the client as Steam sent it, so `managed` false changes nothing
+    // (v1.8.7: the header used to be rewritten before that check).
+    [[nodiscard]] bool RewriteUserStats(bool managed, CMsgProtoBufHeader& header,
+                                        CPlayer_GetUserStats_Response& body);
+
+    // ── Locally answered CD key requests ────────────────────────────────
+    // Replies wait here for the next inbound packet to carry them.
+    inline constexpr size_t kMaxPendingLegacyKeys = 2048;
+
+    // False, leaving the queue as it was, when it already holds `cap` replies:
+    // the caller must then let the request go to Steam instead of dropping it.
+    [[nodiscard]] inline bool TryQueueReply(std::deque<std::vector<uint8>>& queue,
+                                            std::vector<uint8>&& reply, size_t cap)
+    {
+        if (queue.size() >= cap) return false;
+        queue.push_back(std::move(reply));
         return true;
     }
 

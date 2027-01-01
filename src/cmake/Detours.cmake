@@ -10,8 +10,9 @@ include(FetchContent)
 FetchContent_Declare(
     detours
     GIT_REPOSITORY https://github.com/microsoft/Detours.git
-    GIT_TAG        main
-    GIT_SHALLOW    TRUE
+    # Pinned commit, not a branch: this code is linked into the DLL injected into Steam.
+    # No GIT_SHALLOW, which only takes branch or tag names.
+    GIT_TAG        adb07604aa56508448b95bf037c2a6d0d3b6831a
     GIT_PROGRESS   TRUE
     # SOURCE_SUBDIR points at a directory with no CMakeLists.txt so that
     # FetchContent_MakeAvailable downloads the source but does NOT add the

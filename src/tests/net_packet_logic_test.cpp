@@ -372,3 +372,27 @@ namespace {
     }
 
 } // namespace
+
+TEST(RewriteUserStatsTest, OnlyAManagedReplyIsChanged) {
+    CMsgProtoBufHeader header;
+    header.set_eresult(2);
+    CPlayer_GetUserStats_Response body;
+    body.add_stats()->set_stat_id(1);
+
+    EXPECT_FALSE(NetPacketLogic::RewriteUserStats(false, header, body));
+    EXPECT_EQ(header.eresult(), 2) << "an unmanaged app's error was turned into OK";
+    EXPECT_EQ(body.stats_size(), 1);
+
+    EXPECT_TRUE(NetPacketLogic::RewriteUserStats(true, header, body));
+    EXPECT_EQ(header.eresult(), 1);
+    EXPECT_EQ(body.stats_size(), 0);
+}
+
+TEST(LegacyKeyQueueTest, AFullQueueRefusesTheReplyInsteadOfDroppingIt) {
+    std::deque<std::vector<uint8>> queue;
+    EXPECT_TRUE(NetPacketLogic::TryQueueReply(queue, {1}, 2));
+    EXPECT_TRUE(NetPacketLogic::TryQueueReply(queue, {2}, 2));
+    EXPECT_FALSE(NetPacketLogic::TryQueueReply(queue, {3}, 2));
+    ASSERT_EQ(queue.size(), 2u);
+    EXPECT_EQ(queue.front().front(), 1);
+}
