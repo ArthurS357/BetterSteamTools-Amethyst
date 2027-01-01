@@ -3,6 +3,7 @@
 #include "OSTPlatform/include/Http.h"
 #include "Utils/Config/LuaConfig.h"
 #include "Utils/Logging/Log.h"
+#include "Utils/Tickets/EticketCacheLogic.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +55,8 @@ namespace {
         // account mid-session), the cache is evicted and re-minted so the served
         // ticket never disagrees with the account Denuvo now sees.
         uint64_t steamId = 0;
+        // The game's challenge the mint was bound to; empty for the ownership-ticket path.
+        std::vector<uint8_t> nonce;
     };
 
     std::mutex g_mutex;
@@ -117,9 +120,8 @@ namespace {
     // Single backend mint → both tickets. Cached per app on success; failures are
     // not cached so the next call (the game retries ownership/eticket) re-attempts
     // — except a "no owning account" verdict, which is sticky for the session.
-    // nonce and existingSteamId are only used on the first fetch for an app; once
-    // an entry is cached, subsequent calls (ownership vs eticket, any order) share
-    // it so both layers always align to the same account.
+    // Once an entry is cached, ownership and eticket calls share it so both layers
+    // align to the same account; a call with a different nonce mints again.
     bool EnsureFetched(AppId_t appId, std::span<const uint8_t> nonce, uint64_t existingSteamId, CachedTickets& out) {
         // No seteticketurl() in the config: feature off, never touch the network.
         // Callers fall back to the static credential-store ticket, i.e. stock OST.
@@ -138,10 +140,12 @@ namespace {
                     LOG_IPC_DEBUG("EticketClient: appid={} registry SteamID={} differs from cached SteamID={} — evicting stale cache entry and re-minting",
                                   appId, existingSteamId, cachedId);
                     g_cache.erase(it);
-                } else {
+                } else if (EticketCacheLogic::NonceAllowsReuse(it->second.nonce, nonce)) {
                     out = it->second;
                     return true;
                 }
+                // New nonce: mint again below. The old entry stays for the ownership path
+                // until the new mint replaces it.
             }
         }
 
@@ -182,7 +186,8 @@ namespace {
             } else {
                 {
                     std::lock_guard<std::mutex> lock(g_mutex);
-                    g_noOwnerApps.insert(appId);
+                    // A refused re-mint (new nonce) must not hide the tickets already cached.
+                    if (!g_cache.contains(appId)) g_noOwnerApps.insert(appId);
                 }
                 LOG_IPC_DEBUG("EticketClient: appid={} no owning account in pool — skipping on-demand for this session",
                               appId);
@@ -197,6 +202,7 @@ namespace {
         }
 
         CachedTickets fetched;
+        fetched.nonce.assign(nonce.begin(), nonce.end());
         std::string hex;
         if (ExtractStringField(r.body, "eticket", hex)) {
             if (!FromHex(hex, fetched.eticket)) fetched.eticket.clear();
@@ -218,6 +224,12 @@ namespace {
 
         {
             std::lock_guard<std::mutex> lock(g_mutex);
+            // A re-mint that brings no ownership ticket keeps the same account's previous one.
+            if (fetched.ownership.empty()) {
+                const auto prev = g_cache.find(appId);
+                if (prev != g_cache.end() && prev->second.steamId == fetched.steamId)
+                    fetched.ownership = prev->second.ownership;
+            }
             g_cache[appId] = fetched;
             out = fetched;
         }

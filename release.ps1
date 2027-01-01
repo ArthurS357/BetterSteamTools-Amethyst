@@ -68,6 +68,23 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     Fail 'git is not on PATH. release.ps1 needs git for release notes and local tagging.'
 }
 
+# The DLL carries the version from src/CMakeLists.txt and the tag points at HEAD: both must be
+# what -Version says. Checked before the build, so a mistake costs seconds.
+$cmakeLists = Get-Content -LiteralPath (Join-Path $RepoRoot 'src\CMakeLists.txt') -Raw
+if ($cmakeLists -notmatch 'project\(AmethystTool VERSION (\d+\.\d+\.\d+)') {
+    Fail 'Could not read the project version from src\CMakeLists.txt.'
+}
+$projectVersion = $Matches[1]
+if (($Version -replace '-.*$', '') -ne $projectVersion) {
+    Fail "-Version $Version does not match src\CMakeLists.txt ($projectVersion). Bump the project version first."
+}
+
+$dirty = & git -C $RepoRoot status --porcelain
+if ($LASTEXITCODE -ne 0) { Fail "git status failed (exit $LASTEXITCODE)." }
+if ($dirty) {
+    Fail "Working tree is not clean; the package would not match $tagName. Commit or stash first:`n$($dirty -join "`n")"
+}
+
 # ---------------------------------------------------------------------------
 # 1. Build (or verify an existing build)
 # ---------------------------------------------------------------------------
@@ -142,13 +159,42 @@ if (-not $SkipBuild) {
         Push-Location (Join-Path $RepoRoot 'src')
         try {
             foreach ($preset in @('test-release', 'test-debug')) {
-                & ctest --preset $preset
+                & ctest --preset $preset --no-tests=error
                 if ($LASTEXITCODE -ne 0) { Fail "Tests failed for preset '$preset' (exit $LASTEXITCODE)." }
             }
         } finally {
             Pop-Location
         }
         Write-Ok 'Existing build passed both test suites.'
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 1a. Opt-in features that the distributed build must not carry. A cached -D from an earlier
+#     configure survives build.ps1 -Clean, so read what this build really used.
+# ---------------------------------------------------------------------------
+Write-Step 'Verifying build options (CMakeCache.txt)'
+$cachePath = Join-Path $BuildDir 'CMakeCache.txt'
+if (-not (Test-Path -LiteralPath $cachePath)) { Fail "Missing $cachePath; cannot verify the build options." }
+$cache = Get-Content -LiteralPath $cachePath
+foreach ($flag in @('OST_ENABLE_INJECT', 'OST_ENABLE_CLOUD_REDIRECT')) {
+    if (-not ($cache -match "^${flag}:BOOL=OFF$")) {
+        Fail "$flag is not OFF in $cachePath. Reconfigure with -D$flag=OFF and rebuild."
+    }
+}
+Write-Ok 'OST_ENABLE_INJECT and OST_ENABLE_CLOUD_REDIRECT are OFF.'
+# A cached backend URL would be compiled into the public package. The value is not echoed.
+foreach ($line in @($cache -match '^(OST_ETICKET_URL|OST_TOKEER_URL):')) {
+    if (($line -replace '^[^=]*=', '') -ne '') {
+        $name = $line -replace ':.*$', ''
+        Fail "$name is set in $cachePath. Reconfigure with -D$name= and rebuild."
+    }
+}
+Write-Ok 'OST_ETICKET_URL and OST_TOKEER_URL are empty.'
+# A cached -DOPENSTEAMTOOL_VERSION overrides project(): the DLL would not carry -Version.
+foreach ($line in @($cache -match '^OPENSTEAMTOOL_VERSION:')) {
+    if (($line -replace '^[^=]*=', '') -ne $projectVersion) {
+        Fail "Cached override in ${cachePath}: $line. Delete that cache entry and rebuild."
     }
 }
 

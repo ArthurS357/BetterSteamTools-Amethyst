@@ -3,6 +3,7 @@
 #include "OSTPlatform/include/DynamicLibrary.h"
 
 #include <string>
+#include <string_view>
 
 namespace PatternLoader {
 
@@ -21,6 +22,11 @@ namespace PatternLoader {
     // Returns nullptr unless `sig` matches exactly once in the module image. No
     // RVA cache, no popup, no shadow recording: the caller decides what a miss means.
     void* FindUniqueSignature(OSTPlatform::DynamicLibrary::ModuleHandle module, const char* sig);
+
+    // Adds a critical hook that did not get installed for a reason other than a FindPattern
+    // miss (signature outside the TOML, no IPC spec, Detours refusal) to the same popup:
+    // the log is compiled out of Release builds. Init thread only, like FindPattern.
+    void NoteHookFailure(std::string_view what);
 
     // Report unresolved required functions after all hooks have been installed.
     void ReportMissingFunctions();

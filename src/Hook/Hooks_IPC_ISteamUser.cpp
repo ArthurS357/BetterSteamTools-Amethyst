@@ -102,6 +102,14 @@ namespace {
 
         AppId_t appId = Hooks_Misc::ResolveAppId();
 
+        // A new request ends the previous one's ticket: without this, a failed mint on a
+        // second launch would leave GetEncryptedAppTicket serving the first launch's.
+        // Not erased on Get, which a game may call more than once per request.
+        {
+            std::lock_guard<std::mutex> lock(g_freshEticketMutex);
+            g_freshEticket.erase(appId);
+        }
+
         // Strict Denuvo passes a per-launch nonce (pData) here and rejects a
         // stale/cached ticket (88500012). Try an on-demand mint bound to that
         // exact nonce; cache it for GetEncryptedAppTicket. Any failure falls

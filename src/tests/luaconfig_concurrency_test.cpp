@@ -1050,7 +1050,7 @@ TEST_F(LuaConfigConcurrency, StagedBytesCapRejectsHostHeapAmplificationEvenOnFir
     const std::string freshBytes = WriteLua("staged_bytes.lua",
         "addappid(9650)\n"
         "s = string.rep('A', 1048576)\n"
-        "ok, staged_err = pcall(function() for i = 1, 20 do seteticketurl(s) end end) staged_err = tostring(staged_err)\n"
+        "ok, staged_err = pcall(function() for i = 1, 20 do setlegacycdkey(9650, s) end end) staged_err = tostring(staged_err)\n"
         "addappid(9651)\n");
     LuaConfig::ParseFile(freshBytes);
     EXPECT_FALSE(LuaConfig::HasDepot(9650, false)) << "over-budget first load committed staged ops";
@@ -1067,4 +1067,154 @@ TEST_F(LuaConfigConcurrency, StagedBytesCapRejectsHostHeapAmplificationEvenOnFir
     EXPECT_FALSE(LuaConfig::HasDepot(9652, false)) << "over-ops first load committed staged ops";
     EXPECT_FALSE(LuaConfig::HasDepot(9653, false));
     EXPECT_TRUE(stoppedByStagedCap("probe_ops.lua")) << "the op loop stopped on something else";
+}
+
+// v1.8.7: seteticketurl picks where eticket requests go, so like http_get only manifest.lua
+// has it, in any case spelling.
+TEST_F(LuaConfigConcurrency, SetEticketUrlExistsOnlyInManifestLua) {
+    const std::string pack = WriteLua("eticket_pack.lua",
+        "if seteticketurl == nil and _G.seteticketurl == nil and setEticketUrl == nil then addappid(9171) end\n"
+        "seteticketurl('test://from-a-pack')\n");
+    LuaConfig::ParseFile(pack);
+    EXPECT_TRUE(LuaConfig::HasDepot(9171, false)) << "a pack sees seteticketurl";
+    EXPECT_TRUE(LuaConfig::GetEticketUrl().empty()) << "a pack set the eticket URL";
+
+    const std::string manifest = WriteLua("manifest.lua",
+        "if _G.seteticketurl == nil then addAppId(9172) end\n"
+        "setEticketUrl('test://eticket')\n");
+    LuaConfig::ParseFile(manifest);
+    EXPECT_TRUE(LuaConfig::HasDepot(9172, false)) << "the other functions stopped resolving in any case";
+    EXPECT_EQ(LuaConfig::GetEticketUrl(), "test://eticket");
+
+    // The URL outlives the file: put it back for the tests that share this process.
+    WriteLua("manifest.lua", "seteticketurl('')\n");
+    LuaConfig::ParseFile(manifest);
+    EXPECT_TRUE(LuaConfig::GetEticketUrl().empty());
+}
+
+// v1.8.7: string.rep and table.move loop in C, out of the count hook's reach.
+TEST_F(LuaConfigConcurrency, StringRepAndTableMoveStayBounded) {
+    const std::string pack = WriteLua("clib.lua",
+        "if string.rep('', math.maxinteger) == '' and (''):rep(math.maxinteger, '') == '' then addappid(9181) end\n"
+        "ok, err = pcall(table.move, {}, 1, math.maxinteger - 1, 2)\n"
+        "if not ok and tostring(err):find('more than') then addappid(9182) end\n"
+        "if ('ab'):rep(3, ',') == 'ab,ab,ab' and table.move({1, 2, 3}, 1, 3, 2)[4] == 3 then addappid(9183) end\n");
+    const auto start = std::chrono::steady_clock::now();
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+    EXPECT_TRUE(LuaConfig::HasDepot(9181, false)) << "string.rep of two empty strings";
+    EXPECT_TRUE(LuaConfig::HasDepot(9182, false)) << "table.move accepted a huge range";
+    EXPECT_TRUE(LuaConfig::HasDepot(9183, false)) << "ordinary rep/move changed";
+}
+
+// v1.8.7: each call is one VM instruction, so the hook alone would sample far too late.
+TEST_F(LuaConfigConcurrency, RepeatedLongStringRepStopsAtTheBudget) {
+    LuaConfig::SetScriptBudgetMsForTesting(300);
+    const std::string pack = WriteLua("clib_loop.lua",
+        "s = string.rep('x', 1048576)\n"
+        "while true do string.rep(s, 16) end\n");
+    const auto start = std::chrono::steady_clock::now();
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s) << "string.rep outran the CPU budget";
+}
+
+// v1.8.7: insert/remove shift in C too. The length can come from __len or from a sparse border.
+TEST_F(LuaConfigConcurrency, TableInsertAndRemoveStayBounded) {
+    const std::string pack = WriteLua("clib_shift.lua",
+        "local huge = setmetatable({}, { __len = function() return math.maxinteger - 1 end })\n"
+        "ok, err = pcall(table.insert, huge, 1, 'x')\n"
+        "if not ok and tostring(err):find('more than') then addappid(9184) end\n"
+        "ok, err = pcall(table.remove, huge, 1)\n"
+        "if not ok and tostring(err):find('more than') then addappid(9185) end\n"
+        "local calls = 0\n"
+        "local shifty = setmetatable({}, { __len = function() calls = calls + 1 return 0 end })\n"
+        "table.insert(shifty, 1, 'x') table.remove(shifty, 1)\n"
+        "if calls == 2 then addappid(9186) end\n");
+    const auto start = std::chrono::steady_clock::now();
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+    EXPECT_TRUE(LuaConfig::HasDepot(9184, false)) << "table.insert accepted a huge __len";
+    EXPECT_TRUE(LuaConfig::HasDepot(9185, false)) << "table.remove accepted a huge __len";
+    EXPECT_TRUE(LuaConfig::HasDepot(9186, false)) << "__len was read more than once per call";
+}
+
+TEST_F(LuaConfigConcurrency, TableInsertAndRemoveKeepStockBehaviour) {
+    const std::string pack = WriteLua("clib_stock.lua",
+        "local t = {1, 2, 4}\n"
+        "table.insert(t, 3, 3) table.insert(t, 5) table.insert(t, 1, 0)\n"
+        "if table.concat(t, ',') == '0,1,2,3,4,5' then addappid(9187) end\n"
+        "if table.remove(t, 1) == 0 and table.remove(t) == 5 and table.concat(t, ',') == '1,2,3,4'\n"
+        "   and table.remove({}) == nil and table.remove(t, #t + 1) == nil then addappid(9188) end\n"
+        "if not pcall(table.insert, t, 99, 1) and not pcall(table.insert, t)\n"
+        "   and not pcall(table.remove, t, 99) and not pcall(table.insert, 'x', 1) then addappid(9189) end\n");
+    LuaConfig::ParseFile(pack);
+    EXPECT_TRUE(LuaConfig::HasDepot(9187, false)) << "insert changed";
+    EXPECT_TRUE(LuaConfig::HasDepot(9188, false)) << "remove changed";
+    EXPECT_TRUE(LuaConfig::HasDepot(9189, false)) << "argument checks changed";
+}
+
+// v1.8.7: table.concat loops in C over any range it is given. __index = table.concat answers
+// "" for every key without running Lua code, so neither the hook nor the memory cap stops it.
+TEST_F(LuaConfigConcurrency, TableConcatStaysBounded) {
+    const std::string pack = WriteLua("clib_concat.lua",
+        "local sink = setmetatable({}, { __index = table.concat })\n"
+        "ok, err = pcall(table.concat, sink, '', 1, math.maxinteger)\n"
+        "if not ok and tostring(err):find('more than') then addappid(9190) end\n"
+        "local huge = setmetatable({}, { __len = function() return math.maxinteger end })\n"
+        "ok, err = pcall(table.concat, huge)\n"
+        "if not ok and tostring(err):find('more than') then addappid(9191) end\n"
+        "local calls = 0\n"
+        "local shifty = setmetatable({'a', 'b'}, { __len = function()\n"
+        "  calls = calls + 1 return calls == 1 and 2 or math.maxinteger end })\n"
+        "if table.concat(shifty) == 'ab' then addappid(9192) end\n");
+    const auto start = std::chrono::steady_clock::now();
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+    EXPECT_TRUE(LuaConfig::HasDepot(9190, false)) << "table.concat accepted a huge range";
+    EXPECT_TRUE(LuaConfig::HasDepot(9191, false)) << "table.concat accepted a huge __len";
+    EXPECT_TRUE(LuaConfig::HasDepot(9192, false)) << "a second __len answer widened the range";
+}
+
+// v1.8.7: table.sort reads the length itself, so a scripted one cannot be checked first.
+TEST_F(LuaConfigConcurrency, TableSortRefusesWhatItCannotBound) {
+    const std::string pack = WriteLua("clib_sort.lua",
+        "ok, err = pcall(table.sort, setmetatable({2, 1}, {}))\n"
+        "if not ok and tostring(err):find('metatable') then addappid(9193) end\n"
+        "local long = {}\n"
+        "for i = 1, (1 << 20) + 1 do long[i] = i end\n"
+        "ok, err = pcall(table.sort, long)\n"
+        "if not ok and tostring(err):find('more than') then addappid(9194) end\n");
+    LuaConfig::ParseFile(pack);
+    EXPECT_TRUE(LuaConfig::HasDepot(9193, false)) << "table.sort accepted a metatable";
+    EXPECT_TRUE(LuaConfig::HasDepot(9194, false)) << "table.sort accepted more than the limit";
+}
+
+TEST_F(LuaConfigConcurrency, TableConcatAndSortKeepStockBehaviour) {
+    const std::string pack = WriteLua("clib_stock2.lua",
+        "local t = {3, 1, 2}\n"
+        "table.sort(t)\n"
+        "if table.concat(t, ',') == '1,2,3' then addappid(9195) end\n"
+        "table.sort(t, function(a, b) return a > b end)\n"
+        "if table.concat(t) == '321' and table.concat(t, '-', 2, 3) == '2-1' and table.concat({}) == ''\n"
+        "   and table.concat(t, ',', 5, 4) == '' and table.concat(t, nil, nil, nil) == '321' then addappid(9196) end\n"
+        "if not pcall(table.sort, 'x') and not pcall(table.concat, 1) and not pcall(table.concat, {{}})\n"
+        "   and not pcall(table.sort, {1, 2}, 3) then addappid(9197) end\n");
+    LuaConfig::ParseFile(pack);
+    EXPECT_TRUE(LuaConfig::HasDepot(9195, false)) << "sort changed";
+    EXPECT_TRUE(LuaConfig::HasDepot(9196, false)) << "concat changed";
+    EXPECT_TRUE(LuaConfig::HasDepot(9197, false)) << "argument checks changed";
+}
+
+// v1.8.7: comparing long strings is slow and runs no Lua code between two comparisons.
+TEST_F(LuaConfigConcurrency, TableSortStopsAtTheBudget) {
+    LuaConfig::SetScriptBudgetMsForTesting(300);
+    const std::string pack = WriteLua("clib_sort_slow.lua",
+        "local s = ('a'):rep(8 << 20)\n"
+        "local t = {} for i = 1, 100000 do t[i] = s end\n"
+        "table.sort(t)\n"
+        "addappid(9198)\n");
+    const auto start = std::chrono::steady_clock::now();
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s) << "table.sort outran the CPU budget";
+    EXPECT_FALSE(LuaConfig::HasDepot(9198, false));
 }

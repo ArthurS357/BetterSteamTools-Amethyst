@@ -87,6 +87,16 @@ namespace LuaLimits {
         std::size_t bytes_ = 0;
     };
 
+    // table.move(a, first, last, t) loops once per element in C, out of the count hook's reach.
+    inline constexpr long long kMaxTableMove = 1LL << 20;
+
+    [[nodiscard]] constexpr bool TableMoveTooLong(long long first, long long last) noexcept {
+        if (last < first) return false;
+        // Unsigned: last - first cannot overflow, whatever the two integers are.
+        return static_cast<unsigned long long>(last) - static_cast<unsigned long long>(first)
+               >= static_cast<unsigned long long>(kMaxTableMove);
+    }
+
     // A depot key as addappid takes it: exactly 64 hex digits. Anything else would reach
     // GetDecryptionKey, which turns a bad digit into a zero byte without a word.
     [[nodiscard]] constexpr bool IsHexKey64(std::string_view s) noexcept {

@@ -807,6 +807,12 @@ void* FindPatternOptional(OSTPlatform::DynamicLibrary::ModuleHandle module, cons
     return addr;
 }
 
+void NoteHookFailure(std::string_view what)
+{
+    LOG_WARN("PatternLoader: hook not installed: {}", what);
+    g_missingFunctions.Record(what, PatternLoaderLogic::Requirement::Required);
+}
+
 void ReportMissingFunctions()
 {
     const std::vector<std::string> missing = g_missingFunctions.TakeAll();
@@ -819,10 +825,10 @@ void ReportMissingFunctions()
 
     SteamDiagnostics::ShowWarning(
         "AmethystTool - Missing Signatures",
-        "AmethystTool: some functions could not be located.\n\n"
-        "The following functions were not found in the signature file:\n" +
+        "AmethystTool: some functions could not be located or hooked.\n\n"
+        "Affected:\n" +
         list +
-        "\nHooks for these functions are disabled for this session.\n\n"
+        "\nThese hooks are disabled for this session.\n\n"
         "See the AmethystTool README for how to report this.");
 }
 

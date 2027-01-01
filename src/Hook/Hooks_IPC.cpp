@@ -7,7 +7,10 @@
 #include "Hooks_Misc.h"
 #include "Pipe/PipeManager.h"
 #include "Utils/Support/FnvHash.h"
+#include "Utils/SteamMetadata/IPCEmbedded.h"
 #include "Utils/SteamMetadata/IPCLoader.h"
+
+#include <algorithm>
 
 namespace {
 
@@ -188,6 +191,15 @@ namespace Hooks_IPC {
             const auto* m = IPCLoader::Find(e.interfaceName, e.methodName);
             if (!m) {
                 LOG_IPC_WARN("[Handler Disabled] no IPC spec for {}",e.DebugString());
+                // Only the handlers the embedded table carries do real work; the others
+                // (IClientUGC) are diagnostics that normally have no spec. With no spec at
+                // all, IPCLoader has already shown its own popup.
+                if (IPCLoader::MethodCount() != 0 && std::ranges::any_of(IPCEmbedded::kEntries, [&](const auto& k) {
+                        return k.interfaceName == e.interfaceName && k.methodName == e.methodName;
+                    })) {
+                    PatternLoader::NoteHookFailure(
+                        std::format("{}::{} (no IPC spec)", e.interfaceName, e.methodName));
+                }
                 continue;
             }
             [[maybe_unused]] auto& handler = g_Handlers.emplace_back(e,*m);

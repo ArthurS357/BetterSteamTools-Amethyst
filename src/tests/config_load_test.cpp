@@ -45,6 +45,17 @@ TEST(ConfigLoad, FourKeysTomlShapesAndParseErrorFallback) {
         return Config::Load(OSTPlatform::Encoding::PathToUtf8(file));
     };
 
+    // Whatever sends data or writes outside the tool stays off until the file asks for it.
+    const auto expectPrivacyDefaults = [](const char* when) {
+        SCOPED_TRACE(when);
+        EXPECT_FALSE(Config::GetStatsEnableApi());
+        EXPECT_FALSE(Config::GetDonateSettings().enabled);
+        EXPECT_TRUE(Config::GetCacheSettings().url.empty());
+        EXPECT_FALSE(Config::GetCompatDenuvoAliases());
+        EXPECT_FALSE(Config::GetShadowRecord());
+    };
+    expectPrivacyDefaults("before any load");
+
     // First load of the process, broken file: the user's opt-outs cannot be read, so the
     // permissive keys start off and the log stays quiet.
     EXPECT_TRUE(load("[shadow]\nauto_migrate = true\n[log]\nlevel = \"trace\"\n[lua]\npaths = [\"a\"\n").applied);
@@ -61,6 +72,9 @@ TEST(ConfigLoad, FourKeysTomlShapesAndParseErrorFallback) {
     EXPECT_TRUE(Config::GetRemoteRevalidate());
     EXPECT_TRUE(g_failover);
     EXPECT_EQ(Config::GetLogLevel(), Config::LogLevel::Debug);
+    expectPrivacyDefaults("no file");
+    EXPECT_TRUE(load("").applied);
+    expectPrivacyDefaults("an empty file");
 
     const std::string_view edited =
         "[compatibility]\ndenuvo_aliases = true\n"

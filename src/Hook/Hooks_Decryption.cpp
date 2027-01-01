@@ -1,6 +1,7 @@
 #include "Hooks_Decryption.h"
 #include "HookMacros.h"
 #include "dllmain.h"
+#include "Hook/DepotKeyPathLogic.h"
 #include <charconv>
 #include <mutex>
 #include <string>
@@ -44,19 +45,16 @@ namespace {
         // fallback can later search for any available source ticket.
         if (eConfigStore == k_EConfigStoreUserLocal) RecordSeenAppTicketKey(name);
         // Expected shape: ".../<DepotId>\DecryptionKey"
-        if (size_t last = name.find("\\DecryptionKey"); last != std::string::npos) {
-            if (size_t start = name.find_last_of("\\", last - 1); start != std::string::npos) {
-                AppId_t depotId = std::stoul(name.substr(start + 1, last - start - 1));
-                if (const auto& key = LuaConfig::GetDecryptionKey(depotId); !key.empty()) {
-                    if (KeySize >= key.size()) {
-                        LOG_DECRYPTIONKEY_INFO("Providing decryption key for depot {} ({} bytes)",
-                                               depotId, key.size());
-                        memcpy(Key, key.data(), key.size());
-                        return static_cast<int32>(key.size());
-                    }
-                    LOG_DECRYPTIONKEY_WARN("Decryption key for depot {} is too large ({} bytes) for buffer ({} bytes)",
-                                            depotId, key.size(), KeySize);
+        if (const auto depotId = DepotKeyPathLogic::DepotIdFromKeyName(name)) {
+            if (const auto& key = LuaConfig::GetDecryptionKey(*depotId); !key.empty()) {
+                if (KeySize >= key.size()) {
+                    LOG_DECRYPTIONKEY_INFO("Providing decryption key for depot {} ({} bytes)",
+                                           *depotId, key.size());
+                    memcpy(Key, key.data(), key.size());
+                    return static_cast<int32>(key.size());
                 }
+                LOG_DECRYPTIONKEY_WARN("Decryption key for depot {} is too large ({} bytes) for buffer ({} bytes)",
+                                        *depotId, key.size(), KeySize);
             }
         }
         return oConfigStoreGetBinary(pObject, eConfigStore, KeyName, Key, KeySize);

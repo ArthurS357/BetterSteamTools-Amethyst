@@ -526,8 +526,8 @@ namespace Hooks_Package {
         oOnAppInfoUpdated = reinterpret_cast<OnAppInfoUpdated_t>(
             PatternLoader::FindUniqueSignature(client_hModule, IndexRebuildLogic::kOnAppInfoUpdatedSig));
         if (!oOnAppInfoUpdated)
-            LOG_PACKAGE_WARN("OnAppInfoUpdated signature not found (or not unique): "
-                             "injected apps stay unowned until Steam's next appinfo update");
+            PatternLoader::NoteHookFailure("OnAppInfoUpdated (no unique signature match: injected "
+                                           "apps stay unowned until Steam's next appinfo update)");
 
         ARM_CAPTURE_C(GetPackageInfo);
 

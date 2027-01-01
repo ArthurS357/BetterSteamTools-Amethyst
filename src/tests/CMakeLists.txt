@@ -165,6 +165,7 @@ add_executable(AmethystToolTests
     local_achievements_logic_test.cpp
     remote_toml_load_source_test.cpp
     forge_base_cache_test.cpp
+    eticket_cache_logic_test.cpp
     pattern_refresh_logic_test.cpp
     compat_alias_logic_test.cpp
     achievements_logic_test.cpp
@@ -178,6 +179,7 @@ add_executable(AmethystToolTests
     package_reconcile_logic_test.cpp
     index_rebuild_logic_test.cpp
     gate_skip_logic_test.cpp
+    depot_key_path_logic_test.cpp
     pics_diagnostics_logic_test.cpp
     app_id_vec_order_logic_test.cpp
     injected_app_id_logic_test.cpp

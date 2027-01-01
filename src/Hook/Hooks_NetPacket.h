@@ -20,4 +20,8 @@ namespace Hooks_NetPacket {
     // Config::GetDonateSettings().enabled before ever reaching here -- this
     // function does not gate on [donate] itself.
     std::future<uint64_t> RequestManifestCode(AppId_t appId, uint32_t depotId, uint64_t gid);
+
+    // Resolves with 0 every request Steam has left unanswered for too long. For a caller
+    // whose wait on RequestManifestCode gave up.
+    void ExpireStaleManifestRequests();
 }

@@ -108,4 +108,12 @@ LayoutResolver::Step LayoutResolver::Observe(uint32_t matchMask) noexcept {
     return { previous == winner ? Outcome::Latched : Outcome::Awaiting, winner, attempts };
 }
 
+bool RewriteUserStats(bool managed, CMsgProtoBufHeader& header,
+                      CPlayer_GetUserStats_Response& body) {
+    if (!managed) return false;
+    header.set_eresult(static_cast<int32_t>(k_EResultOK));
+    body.clear_stats();
+    return true;
+}
+
 } // namespace NetPacketLogic

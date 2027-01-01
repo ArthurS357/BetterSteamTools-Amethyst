@@ -244,7 +244,7 @@ foreach ($preset in @('release', 'debug')) {
         if ($exitCode -ne 0) {
             Fail "Build failed for preset '$preset' (exit $exitCode). See output above."
         }
-        $warnings = $output | Select-String -Pattern ': warning C\d+:'
+        $warnings = $output | Select-String -Pattern ': warning (C|LNK)\d+:|warning D9025'
         $warningCounts[$preset] = $warnings.Count
     } finally {
         Pop-Location
@@ -261,7 +261,7 @@ foreach ($preset in @('test-release', 'test-debug')) {
     Write-Step "Testing ($preset)"
     Push-Location $SrcDir
     try {
-        & ctest --preset $preset
+        & ctest --preset $preset --no-tests=error
         $exitCode = $LASTEXITCODE
         $testResults[$preset] = $exitCode
         if ($exitCode -ne 0) {
@@ -296,6 +296,10 @@ if (-not $tokeerLine) {
 }
 if ($tokeerLine.Line -notmatch '^\s*1\s+0\s+[0-9A-Fa-f]+\s+TokeerUri\s*$') {
     Fail "TokeerUri is exported but not at ordinal 1 (found: '$($tokeerLine.Line.Trim())'). This breaks the fixed ABI contract."
+}
+$countLine = $exportsOutput | Select-String -Pattern '^\s*(\d+)\s+number of functions'
+if (-not $countLine -or [int]$countLine.Matches[0].Groups[1].Value -ne 1) {
+    Fail "AmethystTool.dll must export TokeerUri only; dumpbin reports '$(if ($countLine) { $countLine.Line.Trim() } else { 'no function count' })'."
 }
 Write-Ok 'TokeerUri confirmed at ordinal 1 (the only export, per the fixed ABI contract).'
 
