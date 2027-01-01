@@ -806,6 +806,8 @@ TEST_F(LuaConfigConcurrency, CollectgarbageIsGoneEverywhere) {
 }
 
 TEST_F(LuaConfigConcurrency, MemoryHogHitsTheCapAndIsCaught) {
+    // Under TSan filling 128 MB takes seconds: the CPU budget must not fire before the memory cap.
+    LuaConfig::SetScriptBudgetMsForTesting(60000);
     const std::string pack = WriteLua("hog.lua",
         "local ok, err = pcall(function() local t = {} for i = 1, 4096 do t[i] = string.rep('x', 1048576) end end)\n"
         "if not ok and tostring(err):find('memory') then addappid(9203) end\n"
