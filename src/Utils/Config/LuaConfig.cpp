@@ -100,9 +100,11 @@ namespace LuaConfig{
     //    any coroutine a script creates, has it. HTTP time does not count: LuaMutexRelease
     //    pushes the deadline out by the time spent there. Past the deadline the hook fires on
     //    every instruction, so a loop wrapped in pcall cannot swallow the error and go on.
-    //    Not interruptible: one long C function (a pathological pattern; table.concat or
-    //    table.sort over an __index that needs no Lua code). string.rep, table.move,
-    //    table.insert and table.remove are guarded (v1.8.7, GuardedStringRep and below).
+    //    Not interruptible: one long C function (a pathological pattern). string.rep and
+    //    table.move/insert/remove/concat/sort are guarded (v1.8.7, GuardedStringRep and
+    //    below). The table guards bound element counts, not time: a long __index chain makes
+    //    each element of move or concat expensive. sort also checks the deadline before
+    //    every comparison (GuardedSortCompare).
     //    __gc is refused for the same reason: Lua runs finalizers with hooks off.
     //  * Memory: LimitedAlloc below; see LuaLimits::kMemoryCap / kHostHeadroom.
     using LuaClock = std::chrono::steady_clock;
@@ -1079,6 +1081,56 @@ namespace LuaConfig{
         return 1;
     }
 
+    // table.concat loops over whatever range it is given, without allocating for empty values.
+    static int GuardedTableConcat(lua_State* L) {
+        ScriptBudgetHook(L, nullptr);
+        luaL_checktype(L, 1, LUA_TTABLE);
+        const lua_Integer first = luaL_optinteger(L, 3, 1);
+        const lua_Integer last = lua_isnoneornil(L, 4) ? luaL_len(L, 1) : luaL_checkinteger(L, 4);
+        if (LuaLimits::TableMoveTooLong(first, last))
+            return luaL_error(L, "table.concat: more than %d elements",
+                              static_cast<int>(LuaLimits::kMaxTableMove));
+        // Hand the checked end to the original, so a second __len answer cannot widen it.
+        lua_settop(L, 4);
+        lua_pushinteger(L, last);
+        lua_replace(L, 4);
+        return lua_tocfunction(L, lua_upvalueindex(1))(L);
+    }
+
+    // The comparator table.sort gets from us. One comparison of long strings, or of a C
+    // function, runs no Lua code, so the deadline is checked here. Upvalue 1: the script's
+    // comparator, or nil for the default `<`.
+    static int GuardedSortCompare(lua_State* L) {
+        ScriptBudgetHook(L, nullptr);
+        if (lua_isnil(L, lua_upvalueindex(1))) {
+            lua_pushboolean(L, lua_lessthan(L, 1, 2));
+            return 1;
+        }
+        lua_pushvalue(L, lua_upvalueindex(1));
+        lua_insert(L, 1);
+        lua_call(L, 2, 1);
+        return 1;
+    }
+
+    // table.sort reads the length itself: a scripted __len could answer differently from what
+    // was checked, so a table with a metatable is refused. Without one the raw length is what
+    // the original will read, and it can still be huge (a sparse table's border).
+    static int GuardedTableSort(lua_State* L) {
+        ScriptBudgetHook(L, nullptr);
+        luaL_checktype(L, 1, LUA_TTABLE);
+        if (lua_getmetatable(L, 1))
+            return luaL_error(L, "table.sort: a table with a metatable is not supported");
+        if (lua_rawlen(L, 1) > static_cast<lua_Unsigned>(LuaLimits::kMaxTableMove))
+            return luaL_error(L, "table.sort: more than %d elements",
+                              static_cast<int>(LuaLimits::kMaxTableMove));
+        // Any other second argument is left for the original to refuse.
+        if (lua_isnoneornil(L, 2) || lua_isfunction(L, 2)) {
+            lua_settop(L, 2);
+            lua_pushcclosure(L, GuardedSortCompare, 1);
+        }
+        return lua_tocfunction(L, lua_upvalueindex(1))(L);
+    }
+
     // Replaces lib.name in place with guard, which gets the original as upvalue 1.
     static void WrapLibFunction(lua_State* L, const char* lib, const char* name, lua_CFunction guard) {
         lua_getglobal(L, lib);
@@ -1268,6 +1320,8 @@ namespace LuaConfig{
         WrapLibFunction(g_lua_state, LUA_TABLIBNAME, "move", GuardedTableMove);
         WrapLibFunction(g_lua_state, LUA_TABLIBNAME, "insert", GuardedTableInsert);
         WrapLibFunction(g_lua_state, LUA_TABLIBNAME, "remove", GuardedTableRemove);
+        WrapLibFunction(g_lua_state, LUA_TABLIBNAME, "concat", GuardedTableConcat);
+        WrapLibFunction(g_lua_state, LUA_TABLIBNAME, "sort", GuardedTableSort);
 
         // Set up case-insensitive global lookup via __index on _G's metatable.
         lua_getglobal(g_lua_state, "_G");

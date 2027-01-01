@@ -1152,3 +1152,69 @@ TEST_F(LuaConfigConcurrency, TableInsertAndRemoveKeepStockBehaviour) {
     EXPECT_TRUE(LuaConfig::HasDepot(9188, false)) << "remove changed";
     EXPECT_TRUE(LuaConfig::HasDepot(9189, false)) << "argument checks changed";
 }
+
+// v1.8.7: table.concat loops in C over any range it is given. __index = table.concat answers
+// "" for every key without running Lua code, so neither the hook nor the memory cap stops it.
+TEST_F(LuaConfigConcurrency, TableConcatStaysBounded) {
+    const std::string pack = WriteLua("clib_concat.lua",
+        "local sink = setmetatable({}, { __index = table.concat })\n"
+        "ok, err = pcall(table.concat, sink, '', 1, math.maxinteger)\n"
+        "if not ok and tostring(err):find('more than') then addappid(9190) end\n"
+        "local huge = setmetatable({}, { __len = function() return math.maxinteger end })\n"
+        "ok, err = pcall(table.concat, huge)\n"
+        "if not ok and tostring(err):find('more than') then addappid(9191) end\n"
+        "local calls = 0\n"
+        "local shifty = setmetatable({'a', 'b'}, { __len = function()\n"
+        "  calls = calls + 1 return calls == 1 and 2 or math.maxinteger end })\n"
+        "if table.concat(shifty) == 'ab' then addappid(9192) end\n");
+    const auto start = std::chrono::steady_clock::now();
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+    EXPECT_TRUE(LuaConfig::HasDepot(9190, false)) << "table.concat accepted a huge range";
+    EXPECT_TRUE(LuaConfig::HasDepot(9191, false)) << "table.concat accepted a huge __len";
+    EXPECT_TRUE(LuaConfig::HasDepot(9192, false)) << "a second __len answer widened the range";
+}
+
+// v1.8.7: table.sort reads the length itself, so a scripted one cannot be checked first.
+TEST_F(LuaConfigConcurrency, TableSortRefusesWhatItCannotBound) {
+    const std::string pack = WriteLua("clib_sort.lua",
+        "ok, err = pcall(table.sort, setmetatable({2, 1}, {}))\n"
+        "if not ok and tostring(err):find('metatable') then addappid(9193) end\n"
+        "local long = {}\n"
+        "for i = 1, (1 << 20) + 1 do long[i] = i end\n"
+        "ok, err = pcall(table.sort, long)\n"
+        "if not ok and tostring(err):find('more than') then addappid(9194) end\n");
+    LuaConfig::ParseFile(pack);
+    EXPECT_TRUE(LuaConfig::HasDepot(9193, false)) << "table.sort accepted a metatable";
+    EXPECT_TRUE(LuaConfig::HasDepot(9194, false)) << "table.sort accepted more than the limit";
+}
+
+TEST_F(LuaConfigConcurrency, TableConcatAndSortKeepStockBehaviour) {
+    const std::string pack = WriteLua("clib_stock2.lua",
+        "local t = {3, 1, 2}\n"
+        "table.sort(t)\n"
+        "if table.concat(t, ',') == '1,2,3' then addappid(9195) end\n"
+        "table.sort(t, function(a, b) return a > b end)\n"
+        "if table.concat(t) == '321' and table.concat(t, '-', 2, 3) == '2-1' and table.concat({}) == ''\n"
+        "   and table.concat(t, ',', 5, 4) == '' and table.concat(t, nil, nil, nil) == '321' then addappid(9196) end\n"
+        "if not pcall(table.sort, 'x') and not pcall(table.concat, 1) and not pcall(table.concat, {{}})\n"
+        "   and not pcall(table.sort, {1, 2}, 3) then addappid(9197) end\n");
+    LuaConfig::ParseFile(pack);
+    EXPECT_TRUE(LuaConfig::HasDepot(9195, false)) << "sort changed";
+    EXPECT_TRUE(LuaConfig::HasDepot(9196, false)) << "concat changed";
+    EXPECT_TRUE(LuaConfig::HasDepot(9197, false)) << "argument checks changed";
+}
+
+// v1.8.7: comparing long strings is slow and runs no Lua code between two comparisons.
+TEST_F(LuaConfigConcurrency, TableSortStopsAtTheBudget) {
+    LuaConfig::SetScriptBudgetMsForTesting(300);
+    const std::string pack = WriteLua("clib_sort_slow.lua",
+        "local s = ('a'):rep(8 << 20)\n"
+        "local t = {} for i = 1, 100000 do t[i] = s end\n"
+        "table.sort(t)\n"
+        "addappid(9198)\n");
+    const auto start = std::chrono::steady_clock::now();
+    LuaConfig::ParseFile(pack);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s) << "table.sort outran the CPU budget";
+    EXPECT_FALSE(LuaConfig::HasDepot(9198, false));
+}

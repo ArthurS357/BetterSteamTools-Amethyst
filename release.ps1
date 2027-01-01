@@ -183,6 +183,14 @@ foreach ($flag in @('OST_ENABLE_INJECT', 'OST_ENABLE_CLOUD_REDIRECT')) {
     }
 }
 Write-Ok 'OST_ENABLE_INJECT and OST_ENABLE_CLOUD_REDIRECT are OFF.'
+# A cached backend URL would be compiled into the public package. The value is not echoed.
+foreach ($line in @($cache -match '^(OST_ETICKET_URL|OST_TOKEER_URL):')) {
+    if (($line -replace '^[^=]*=', '') -ne '') {
+        $name = $line -replace ':.*$', ''
+        Fail "$name is set in $cachePath. Reconfigure with -D$name= and rebuild."
+    }
+}
+Write-Ok 'OST_ETICKET_URL and OST_TOKEER_URL are empty.'
 # A cached -DOPENSTEAMTOOL_VERSION overrides project(): the DLL would not carry -Version.
 foreach ($line in @($cache -match '^OPENSTEAMTOOL_VERSION:')) {
     if (($line -replace '^[^=]*=', '') -ne $projectVersion) {
